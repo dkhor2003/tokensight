@@ -32,7 +32,11 @@ Always think through:
   missing from `internal/pricing/`, SIGINT halfway through a scan. Partial
   results are acceptable; wrong totals are not.
 - Idempotency — re-running `scan` over the same logs must not double-count.
-  Say what the dedupe key is (session ID + turn index, file offset).
+  Say what the dedupe key is. For Claude Code it is two keys at two grains,
+  not one: records dedupe on `uuid`, billable usage dedupes on `requestId`
+  (see the one-request-many-records gotcha below). Enforce both with `UNIQUE`
+  constraints and `INSERT ... ON CONFLICT DO NOTHING` so idempotency is a
+  database property, not a Go invariant someone has to remember.
 - Cost of growth — `/metrics` recomputes from SQLite on every scrape. If a
   change turns that into a full scan over months of sessions, say so and
   propose the index or rollup.
@@ -81,13 +85,22 @@ docker compose down          # stop and remove containers
 - `internal/metrics/` — Prometheus collector definitions and the `/metrics`
   HTTP handler (`promhttp`). Metrics are computed from SQLite on scrape, not
   cached in memory.
+- `internal/scan/` — walks each tool's log dir, hands files to the matching
+  parser, commits per file. Shared by `scan` and (later) `watch` so discovery
+  rules live in one place. One transaction per file: a SIGINT mid-run leaves
+  already-scanned files durably stored.
 - `cmd/tokensight/` — CLI entrypoint and subcommands (Cobra). Keep command
   files thin; business logic belongs in `internal/`.
 - `docker/` — `docker-compose.yml`, `prometheus.yml`, and
   `grafana/provisioning/` (datasource + dashboard JSON, checked in — the
   dashboard must render with zero manual Grafana setup after `docker compose up`).
 - Schema lives in `internal/store/schema.sql`, embedded via `go:embed` and
-  applied on startup. No migration framework yet — schema changes are
+  applied on startup. Three tables carry three grains: `turns` (one row per
+  log record, keyed by `uuid`), `request_usage` (one row per API request,
+  keyed by `request_id`), and `tool_calls` (one row per agent tool
+  invocation, keyed by the provider's tool-use ID). Token and cost
+  aggregates read `request_usage`; `tool_calls_total` reads `tool_calls`.
+  Don't collapse them. No migration framework yet — schema changes are
   additive `ALTER TABLE` statements appended to that file with a version
   comment.
 
@@ -111,12 +124,18 @@ Conventions:
 - Counters are monotonic across restarts because they are recomputed from
   SQLite, not accumulated in memory. A re-scan that double-counts shows up
   here as a counter that jumps — see the idempotency rule above.
+- `type` on `tokens_total` splits cache tokens into `cache_read` and
+  `cache_write` rather than a single `cached`, because providers bill them at
+  very different rates (a cache read is roughly an order of magnitude cheaper
+  than the write that created it). Blending them into one series makes
+  `estimated_cost_usd_total` systematically wrong and gives the dashboard no
+  way to show a cache that is being written more often than it is read.
 
 Core usage and cost:
 
 | Metric | Type | Labels |
 | --- | --- | --- |
-| `tokensight_tokens_total` | counter | `tool`, `model`, `project`, `type` (`input`/`output`/`cached`) |
+| `tokensight_tokens_total` | counter | `tool`, `model`, `project`, `type` (`input`/`output`/`cache_read`/`cache_write`) |
 | `tokensight_estimated_cost_usd_total` | counter | `tool`, `model`, `project` |
 | `tokensight_session_duration_seconds` | histogram | `tool`, `project` |
 | `tokensight_active_sessions` | gauge | `tool`, `project` |
@@ -180,7 +199,10 @@ new collector.
 
 ## Code style
 
-- Go 1.22+. Run `gofmt`/`goimports` before every commit (most editors do this
+- Go 1.25+ — the floor is set by `modernc.org/sqlite`, which requires it as of
+  v1.58.0. Bumping the driver can raise this again; a build box pinned to
+  `GOTOOLCHAIN=local` on an older Go will fail rather than silently download a
+  toolchain. Run `gofmt`/`goimports` before every commit (most editors do this
   on save — if yours doesn't, run `gofmt -w .`).
 - Return errors, don't panic, outside of `main()` and true invariant
   violations. Wrap errors with `fmt.Errorf("...: %w", err)` for context.
@@ -215,6 +237,20 @@ new collector.
 - JSONL files are appended to while a session is active — `watch` mode must
   handle partial trailing lines (buffer until newline via `bufio.Scanner` /
   `bufio.Reader.ReadString`) instead of assuming each read is a complete record.
+- One API request becomes MANY JSONL records in Claude Code logs — one per
+  content block (`thinking`, each `tool_use`) — and every one of them repeats
+  the same complete `usage` object. Summing `usage` per record inflates
+  tokens and cost: measured at 1.83x over a real `~/.claude/projects` tree
+  (1,267 assistant records, 639 distinct `requestId`s). Attribute usage once
+  per `requestId`; count tool calls per record, since those really are
+  distinct invocations. This is the failure that looks like "I spend more
+  than I thought" rather than like a bug, so it has a fixture test.
+- Cache token accounting is finer than read-vs-write: Claude Code reports
+  `cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`
+  separately, and the two TTLs are priced differently. Store all three
+  columns (`cache_read`, `cache_write_5m`, `cache_write_1h`) even though
+  `tokens_total` currently exports writes as one `cache_write` series — the
+  data is unrecoverable once discarded, the label can widen later.
 - Cost estimates come from a static pricing table in `internal/pricing/`,
   which goes stale when providers change prices. Check it before trusting
   cost numbers in a bug report.
