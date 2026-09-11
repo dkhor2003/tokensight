@@ -1,0 +1,223 @@
+# Tokensight
+
+Local-first CLI that parses AI coding tool session logs (Claude Code, Codex,
+and future sources) into SQLite, exposes Prometheus metrics, and ships a
+pre-provisioned Grafana dashboard for cost/token/usage visibility and budget
+alerting. No data leaves the user's machine. Ships as a single static binary.
+
+## Working style
+
+Work like a senior experience Go engineer who has shipped this kind of tool before: a single-binary, local-first log parser where the hard parts are malformed input, files that change while you read them, and numbers users will trust enough to alert on.
+
+When there's a real fork in the design:
+
+- List each option with 2-3 concrete pros/cons.
+- Suggest the one you recommend, and why, in one sentence.
+- Wait for my confirmation before writing implementation code. Sketching a
+  struct or a query to make an option concrete is fine.
+
+When writing code:
+
+- Clarity over cleverness — people read this source to decide whether to
+  trust its cost numbers.
+- Name the tradeoff you made: one wide query vs several small ones, an extra
+  column vs a join, buffering vs memory, allocation vs readability.
+- Flag anything whose behavior changes when a JSONL file is mid-append, a
+  session log is rotated or deleted, or `scan` and `watch` hit the same
+  SQLite file at once.
+
+Always think through:
+
+- Failure modes — a truncated line, a log dir that doesn't exist, a model ID
+  missing from `internal/pricing/`, SIGINT halfway through a scan. Partial
+  results are acceptable; wrong totals are not.
+- Idempotency — re-running `scan` over the same logs must not double-count.
+  Say what the dedupe key is (session ID + turn index, file offset).
+- Cost of growth — `/metrics` recomputes from SQLite on every scrape. If a
+  change turns that into a full scan over months of sessions, say so and
+  propose the index or rollup.
+
+If a request is ambiguous, ask one clarifying question before proceeding —
+don't assume.
+
+## Commands
+
+```bash
+# Build
+go build -o bin/tokensight ./cmd/tokensight
+
+# Run the CLI
+go run ./cmd/tokensight scan     # one-off parse of log sources into SQLite
+go run ./cmd/tokensight watch    # long-running: tails logs, updates SQLite, serves /metrics
+go run ./cmd/tokensight report   # prints a summary table to stdout
+
+# Tests — always run the full suite before considering a change done
+go test ./...
+
+# Run a single package/test while iterating
+go test ./internal/parser/... -run TestCodex
+
+# Lint + vet — run both after any code change
+golangci-lint run
+go vet ./...
+
+# Local observability stack
+docker compose up -d         # starts prometheus + grafana
+docker compose down          # stop and remove containers
+```
+
+`tokensight watch` must be running on the host (not in Docker) before
+`docker compose up` — Prometheus scrapes `host.docker.internal:9477`.
+
+## Architecture
+
+- `internal/parser/` — one file per log source (`claudecode.go`, `codex.go`),
+  each implementing the `Parser` interface defined in `parser.go`. Parsers
+  normalize their tool's JSONL format into the shared `Session`/`Turn` structs
+  in `internal/model/`. Add new tools here.
+- `internal/store/` — all SQLite access goes through this package
+  (`modernc.org/sqlite`, no cgo, keeps the static-binary build simple). Never
+  open a `sql.DB` anywhere else.
+- `internal/metrics/` — Prometheus collector definitions and the `/metrics`
+  HTTP handler (`promhttp`). Metrics are computed from SQLite on scrape, not
+  cached in memory.
+- `cmd/tokensight/` — CLI entrypoint and subcommands (Cobra). Keep command
+  files thin; business logic belongs in `internal/`.
+- `docker/` — `docker-compose.yml`, `prometheus.yml`, and
+  `grafana/provisioning/` (datasource + dashboard JSON, checked in — the
+  dashboard must render with zero manual Grafana setup after `docker compose up`).
+- Schema lives in `internal/store/schema.sql`, embedded via `go:embed` and
+  applied on startup. No migration framework yet — schema changes are
+  additive `ALTER TABLE` statements appended to that file with a version
+  comment.
+
+## Metrics
+
+Everything here is exported by `internal/metrics/` and computed from SQLite on
+scrape. These names are the contract the Grafana dashboards are built against
+— renaming one is a breaking change that also touches
+`docker/grafana/provisioning/`.
+
+Conventions:
+
+- Prefix every metric `tokensight_`. Base units only (seconds, bytes, USD),
+  `_total` suffix on counters.
+- Shared label set is `tool` (`claude-code`, `codex`), `model`, `project`.
+  `tool` always means the AI coding tool the log came from.
+- Never label by session ID, file path, or turn ID — that is unbounded
+  cardinality and will melt Prometheus on a busy machine. Per-session
+  questions are answered by histograms, not labels. `project` is a basename
+  or stable slug, never the full filesystem path.
+- Counters are monotonic across restarts because they are recomputed from
+  SQLite, not accumulated in memory. A re-scan that double-counts shows up
+  here as a counter that jumps — see the idempotency rule above.
+
+Core usage and cost:
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `tokensight_tokens_total` | counter | `tool`, `model`, `project`, `type` (`input`/`output`/`cached`) |
+| `tokensight_estimated_cost_usd_total` | counter | `tool`, `model`, `project` |
+| `tokensight_session_duration_seconds` | histogram | `tool`, `project` |
+| `tokensight_active_sessions` | gauge | `tool`, `project` |
+
+Distributions — these exist so "cost per session" is answerable without a
+`session_id` label:
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `tokensight_session_cost_usd` | histogram | `tool`, `project` |
+| `tokensight_turn_tokens` | histogram | `tool`, `model` |
+
+Set explicit buckets on both, plus `session_duration_seconds`. The client
+library defaults are HTTP-latency shaped (5ms–10s) and useless for sessions
+that run for hours or turns that burn six-figure token counts.
+
+Correctness and exporter health — a parser broken by an upstream log-format
+change looks exactly like "no spend", so these are what keep a flat dashboard
+honest:
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `tokensight_last_successful_parse_timestamp_seconds` | gauge | `tool` |
+| `tokensight_log_lines_skipped_total` | counter | `tool`, `reason` |
+| `tokensight_unpriced_turns_total` | counter | `tool`, `model` |
+
+- `reason` is a closed set (`malformed`, `truncated`, `unknown_schema`) — never
+  an error string, which would be unbounded cardinality.
+- `tokensight_unpriced_turns_total` increments when a model ID is missing from
+  `internal/pricing/`. Nonzero means `estimated_cost_usd_total` is undercounting;
+  surface it on the dashboard rather than failing the scrape.
+
+Budget guardrail:
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `tokensight_budget_utilization_ratio` | gauge | `period` (`daily`/`weekly`) |
+
+Current-period spend over the configured budget, so the Grafana gauge and the
+Alertmanager rule read the same number instead of each recomputing a rate
+threshold. Alert on this, not on `rate(tokensight_estimated_cost_usd_total)`.
+
+Usage breakdown:
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `tokensight_tool_calls_total` | counter | `tool`, `agent_tool` |
+
+`agent_tool` is the tool the agent invoked (`Bash`, `Edit`, `Read`) — distinct
+from `tool`, the coding tool the session belongs to. Answers "what is driving
+my spend" when raw token counts can't.
+
+Do not export these — they are PromQL, not metrics:
+
+- Burn rate — `rate(tokensight_estimated_cost_usd_total[1h])`.
+- Cache hit ratio — from `tokensight_tokens_total` split by `type`.
+- Mean cost per session — `_sum / _count` on `tokensight_session_cost_usd`.
+
+Put anything reused across panels in a Prometheus recording rule instead of a
+new collector.
+
+## Code style
+
+- Go 1.22+. Run `gofmt`/`goimports` before every commit (most editors do this
+  on save — if yours doesn't, run `gofmt -w .`).
+- Return errors, don't panic, outside of `main()` and true invariant
+  violations. Wrap errors with `fmt.Errorf("...: %w", err)` for context.
+- Structs (not `map[string]any`) for anything crossing a package boundary
+  (`Session`, `Turn`, `MetricSample`).
+- No ORM — raw SQL via `database/sql`, parameterized queries only.
+- Prefer table-driven tests (`for _, tt := range tests`) — this is the
+  existing convention across the test suite, follow it for new tests.
+
+## Testing
+
+- New parser → add a fixture JSONL file under
+  `internal/parser/testdata/<tool>/` and a corresponding table-driven test.
+  Use real (anonymized) log shapes, not hand-invented ones.
+- Every new Prometheus metric needs a test asserting its value after seeding
+  known SQLite rows — see `internal/metrics/metrics_test.go` for the pattern.
+- Prefer running a single package/test during iteration; run `go test ./...`
+  before calling a task done.
+
+## Repo etiquette
+
+- Branch naming: `feat/<short-desc>`, `fix/<short-desc>`.
+- Commits: imperative mood, one logical change per commit.
+- Every PR touching `schema.sql` or `internal/metrics/` must update
+  `docker/grafana/provisioning/dashboards/` if a panel is affected.
+
+## Gotchas
+
+- Log paths differ per tool and OS (`~/.claude/projects/`, `~/.codex/sessions/`).
+  Never hardcode `~` — resolve via `os.UserHomeDir()` and allow override via
+  `TOKENSIGHT_<TOOL>_LOG_DIR` env vars (see `internal/config`).
+- JSONL files are appended to while a session is active — `watch` mode must
+  handle partial trailing lines (buffer until newline via `bufio.Scanner` /
+  `bufio.Reader.ReadString`) instead of assuming each read is a complete record.
+- Cost estimates come from a static pricing table in `internal/pricing/`,
+  which goes stale when providers change prices. Check it before trusting
+  cost numbers in a bug report.
+- `modernc.org/sqlite` is pure-Go (no cgo) — keep it that way so
+  `CGO_ENABLED=0` cross-compilation keeps working. Don't swap in
+  `mattn/go-sqlite3` without discussing it first.
