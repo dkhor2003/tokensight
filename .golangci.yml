@@ -1,0 +1,40 @@
+# golangci-lint configuration.
+#
+# The default "standard" set (errcheck, govet, ineffassign, staticcheck,
+# unused) is the floor. The exclusions below are deliberate: each one is a
+# case where the returned error carries no information we could act on, and
+# checking it would add noise that hides the errors that do matter.
+version: "2"
+
+linters:
+  default: standard
+
+  settings:
+    errcheck:
+      exclude-functions:
+        # Writing to stdout/stderr. If the terminal has gone away there is
+        # nothing useful to do, and threading the error back would displace
+        # the real error the command was trying to report.
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - (*text/tabwriter.Writer).Flush
+
+        # Close on a read path. The rows and statements were already read
+        # successfully; a Close error says nothing about the data we have,
+        # and there is no recovery beyond what the deferred call already did.
+        - (*database/sql.Rows).Close
+        - (*database/sql.Stmt).Close
+        - (*os.File).Close
+
+        # Close on an error path, where a second error cannot improve the
+        # first one we are already returning.
+        - (*database/sql.DB).Close
+
+  exclusions:
+    rules:
+      # Tests fail loudly on their own; an unchecked Close in a t.Cleanup
+      # cannot hide a real defect the way one in library code can.
+      - path: _test\.go
+        linters:
+          - errcheck
