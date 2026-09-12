@@ -48,7 +48,7 @@ func TestClaudeCodeParseFile(t *testing.T) {
 		{
 			name:          "bad lines are counted, not fatal",
 			file:          "malformed.jsonl",
-			wantTurns:     3, // good record, one lacking a requestId, one synthetic
+			wantTurns:     4, // good record, one lacking a requestId, two synthetic
 			wantUsageRows: 1, // usage without a requestId cannot be deduped, so it is dropped
 			wantToolCalls: 1,
 			wantIgnored:   0,
@@ -57,7 +57,7 @@ func TestClaudeCodeParseFile(t *testing.T) {
 				model.SkipMalformed:     1, // truncated JSON mid-line
 				model.SkipUnknownSchema: 2, // missing uuid; real usage with no requestId
 				model.SkipTruncated:     1, // final line still being appended
-				// The synthetic record is NOT here: zero-token local messages
+				// Neither synthetic record is here: zero-token local messages
 				// are a normal, silent no-op.
 			},
 		},
@@ -168,28 +168,47 @@ func TestClaudeCodeCacheTTLSplit(t *testing.T) {
 }
 
 // TestClaudeCodeSyntheticRecords covers messages Claude Code generates itself
-// (API errors, interrupts): zero usage, no request ID, model "<synthetic>".
-// They are real turns but were never billed, so they must neither inflate the
-// skip counter nor leak a bogus model label.
+// (API errors, interrupts): zero usage and model "<synthetic>". They are real
+// turns but were never billed, so they must neither inflate the skip counter
+// nor leak a bogus model label.
+//
+// The fixture holds both shapes seen in a real ~/.claude/projects tree: one
+// without a request ID, and one WITH — the second is why the guard keys on
+// the model and the zero usage rather than on a missing request ID.
 func TestClaudeCodeSyntheticRecords(t *testing.T) {
 	res := parseTestFile(t, "malformed.jsonl")
 
-	var found bool
-	for _, turn := range res.Turns {
-		if turn.UUID != "aaaaaaaa-0000-0000-0000-000000000004" {
-			continue
-		}
-		found = true
-		if turn.Model != "" {
-			t.Errorf("synthetic turn model = %q, want empty", turn.Model)
-		}
+	tests := []struct {
+		name string
+		uuid string
+	}{
+		{"synthetic without a request ID", "aaaaaaaa-0000-0000-0000-000000000004"},
+		{"synthetic with a request ID", "aaaaaaaa-0000-0000-0000-000000000005"},
 	}
-	if !found {
-		t.Fatal("synthetic record was dropped; it is still a turn in the session")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var found bool
+			for _, turn := range res.Turns {
+				if turn.UUID != tt.uuid {
+					continue
+				}
+				found = true
+				if turn.Model != "" {
+					t.Errorf("synthetic turn model = %q, want empty", turn.Model)
+				}
+			}
+			if !found {
+				t.Fatal("synthetic record was dropped; it is still a turn in the session")
+			}
+		})
 	}
 
+	// A synthetic record must never reach request_usage. One that did would
+	// be a $0.00 row with an empty model, parked in unpriced_turns_total
+	// forever and teaching the reader to ignore a metric whose whole job is
+	// to say "your cost estimate is low".
 	for _, u := range res.Usage {
-		if u.Model == syntheticModel {
+		if u.Model == syntheticModel || u.Model == "" {
 			t.Errorf("synthetic record produced a usage row: %+v", u)
 		}
 	}

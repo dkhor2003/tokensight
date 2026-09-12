@@ -251,6 +251,13 @@ new collector.
   columns (`cache_read`, `cache_write_5m`, `cache_write_1h`) even though
   `tokens_total` currently exports writes as one `cache_write` series — the
   data is unrecoverable once discarded, the label can widen later.
+- Messages Claude Code generated itself carry model `<synthetic>` and all-zero
+  usage — an API error or an interrupt, never an API call. Most have no
+  `requestId`, but **some do** (2 of 2,310 requests in a real tree). Detect
+  them by model + zero usage, not by a missing `requestId`: storing one
+  creates a `request_usage` row worth $0.00 with an empty model, which then
+  sits in `unpriced_turns_total` forever and teaches the reader to ignore the
+  one metric whose job is to say the cost estimate is low.
 - Cost estimates come from a static pricing table in `internal/pricing/`,
   which goes stale when providers change prices. Check it before trusting
   cost numbers in a bug report.
