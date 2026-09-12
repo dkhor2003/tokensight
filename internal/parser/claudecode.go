@@ -155,14 +155,7 @@ func (c *ClaudeCode) parseLine(line string, res *Result, usageSeen map[string]st
 	}
 
 	project := projectFromCWD(rec.CWD)
-	var modelID string
-	if rec.Message != nil && rec.Message.Model != syntheticModel {
-		// "<synthetic>" marks a message Claude Code generated locally. Left
-		// in place it would become a `model` label value and, at pricing
-		// time, a permanent entry in unpriced_turns_total for a model that
-		// was never billed.
-		modelID = rec.Message.Model
-	}
+	modelID := normalizeModel(rec)
 
 	res.Turns = append(res.Turns, model.Turn{
 		UUID:        rec.UUID,
@@ -183,13 +176,20 @@ func (c *ClaudeCode) parseLine(line string, res *Result, usageSeen map[string]st
 	// Usage — once per request, never once per record.
 	if u := rec.Message.Usage; u != nil {
 		switch {
-		case rec.RequestID == "" && u.isZero():
+		case u.isZero() && modelID == "":
 			// Locally generated messages (API errors, interrupts) carry
-			// model "<synthetic>", no request ID, and all-zero usage. They
-			// never hit the API, so there is nothing to attribute and
-			// nothing wrong — counting them as skipped would leave
-			// log_lines_skipped_total permanently nonzero and train users to
-			// ignore the metric that catches a genuinely broken parser.
+			// model "<synthetic>" and all-zero usage. They never hit the
+			// API, so there is nothing to attribute and nothing wrong —
+			// counting them as skipped would leave log_lines_skipped_total
+			// permanently nonzero and train users to ignore the metric that
+			// catches a genuinely broken parser.
+			//
+			// Keyed on the model and the zero usage, NOT on a missing
+			// request ID: observed in a real tree, a synthetic record can
+			// carry a requestId. Storing one produces a request_usage row
+			// worth $0.00 whose model is empty, which then sits in
+			// unpriced_turns_total forever — the same "ignore that metric"
+			// failure, moved one metric over.
 		case rec.RequestID == "":
 			// Real tokens we cannot attribute: without a request ID the
 			// repeated records cannot be collapsed. Skipping undercounts and
@@ -220,12 +220,30 @@ func (c *ClaudeCode) parseLine(line string, res *Result, usageSeen map[string]st
 	}
 }
 
+// normalizeModel returns the model ID to store for a record, or "" if there
+// is none worth storing.
+//
+// "<synthetic>" marks a message Claude Code generated locally (an API error,
+// an interrupt) rather than receiving from the API. Left in place it would
+// become a `model` label value and, at pricing time, a permanent entry in
+// unpriced_turns_total for a model that was never billed.
+//
+// Shared by the turn and the usage row so the two can never disagree about
+// what model a request ran on — they are joined on request_id downstream, and
+// a mismatch there would split one request across two `model` label values.
+func normalizeModel(rec ccRecord) string {
+	if rec.Message == nil || rec.Message.Model == syntheticModel {
+		return ""
+	}
+	return rec.Message.Model
+}
+
 func buildUsage(rec ccRecord, u *ccUsage, project string) model.RequestUsage {
 	out := model.RequestUsage{
 		RequestID:       rec.RequestID,
 		SessionID:       rec.SessionID,
 		Tool:            model.ToolClaudeCode,
-		Model:           rec.Message.Model,
+		Model:           normalizeModel(rec),
 		Project:         project,
 		Timestamp:       rec.Timestamp,
 		InputTokens:     u.InputTokens,

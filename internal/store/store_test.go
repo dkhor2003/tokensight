@@ -2,12 +2,19 @@ package store
 
 import (
 	"context"
+	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/dkhor2003/tokensight/internal/model"
 )
+
+// costEpsilon is the tolerance for dollar comparisons. Rates like 6.25 and
+// 0.50 are not exact in binary and cost is an estimate, so bit equality would
+// be testing float64 rather than this package.
+const costEpsilon = 1e-9
 
 func TestInsertIsIdempotent(t *testing.T) {
 	ctx := context.Background()
@@ -95,15 +102,18 @@ func TestSummarize(t *testing.T) {
 		t.Fatalf("insert: %v", err)
 	}
 
-	rows, err := st.Summarize(ctx)
+	sum, err := st.Summarize(ctx)
 	if err != nil {
 		t.Fatalf("summarize: %v", err)
 	}
-	if len(rows) != 1 {
-		t.Fatalf("summary rows = %d, want 1", len(rows))
+	if len(sum.Projects) != 1 {
+		t.Fatalf("summary rows = %d, want 1", len(sum.Projects))
+	}
+	if len(sum.Unpriced) != 0 {
+		t.Errorf("unpriced = %+v, want none (claude-opus-5 is in the table)", sum.Unpriced)
 	}
 
-	got := rows[0]
+	got := sum.Projects[0]
 	tests := []struct {
 		field string
 		got   int64
@@ -112,11 +122,12 @@ func TestSummarize(t *testing.T) {
 		{"sessions", got.Sessions, 1},
 		{"requests", got.Requests, 1},
 		{"tool calls", got.ToolCall, 2},
-		{"input tokens", got.InputTokens, 2},
-		{"output tokens", got.OutputTokens, 297},
-		{"cache read", got.CacheReadTokens, 14188},
-		{"cache write 1h", got.CacheWrite1hTokens, 7222},
+		{"input tokens", got.Tokens.Input, 2},
+		{"output tokens", got.Tokens.Output, 297},
+		{"cache read", got.Tokens.CacheRead, 14188},
+		{"cache write 1h", got.Tokens.CacheWrite1h, 7222},
 		{"total tokens", got.TotalTokens(), 21709},
+		{"unpriced requests", got.UnpricedRequests, 0},
 	}
 	for _, tt := range tests {
 		if tt.got != tt.want {
@@ -126,15 +137,195 @@ func TestSummarize(t *testing.T) {
 	if got.Tool != model.ToolClaudeCode || got.Project != "demo" {
 		t.Errorf("labels = %s/%s, want claude-code/demo", got.Tool, got.Project)
 	}
+
+	// Opus 5: $5/$25 in and out, $0.50 cache read, $10 1h cache write.
+	wantCost := (2*5.0 + 297*25.0 + 14188*0.50 + 7222*10.0) / 1e6
+	if math.Abs(got.CostUSD-wantCost) > costEpsilon {
+		t.Errorf("cost = %v, want %v", got.CostUSD, wantCost)
+	}
+}
+
+// TestSummarizeCostIsRecomputedNotStored is the guarantee that makes deriving
+// cost at read time worth it: nothing in SQLite holds a dollar figure, so a
+// corrected rate takes effect without a backfill.
+func TestSummarizeCostIsRecomputedNotStored(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if _, err := st.Insert(ctx, sampleBatch()); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	// Close the rows before touching the store again: Open pins the pool to a
+	// single connection, so an open result set holds the only one and any
+	// further query blocks until it is released rather than failing.
+	names := func() []string {
+		rows, err := st.DB().QueryContext(ctx, `SELECT * FROM request_usage LIMIT 0`)
+		if err != nil {
+			t.Fatalf("describe request_usage: %v", err)
+		}
+		defer rows.Close()
+		names, err := rows.Columns()
+		if err != nil {
+			t.Fatalf("columns: %v", err)
+		}
+		return names
+	}()
+
+	if len(names) == 0 {
+		t.Fatal("request_usage reported no columns")
+	}
+	for _, n := range names {
+		if strings.Contains(n, "cost") || strings.Contains(n, "usd") {
+			t.Errorf("request_usage has a persisted cost column %q; "+
+				"ON CONFLICT DO NOTHING would freeze a stale rate into it", n)
+		}
+	}
+
+	// Two calls over unchanged rows must agree, since both recompute from the
+	// same table and the same static rates.
+	first, err := st.Summarize(ctx)
+	if err != nil {
+		t.Fatalf("first summarize: %v", err)
+	}
+	second, err := st.Summarize(ctx)
+	if err != nil {
+		t.Fatalf("second summarize: %v", err)
+	}
+	if first.TotalCostUSD() != second.TotalCostUSD() {
+		t.Errorf("cost changed between calls: %v then %v",
+			first.TotalCostUSD(), second.TotalCostUSD())
+	}
+}
+
+// TestSummarizeUnpricedModel covers the milestone requirement directly: an
+// unknown model ID must not fail, must not be priced as free, and must be
+// named so the undercount is visible.
+func TestSummarizeUnpricedModel(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	ts := time.Unix(1_700_000_000, 0)
+	priced := model.RequestUsage{
+		RequestID: "req_priced", SessionID: "s1", Tool: model.ToolClaudeCode,
+		Model: "claude-opus-5", Project: "demo", Timestamp: ts,
+		OutputTokens: 1_000_000,
+	}
+	unknown := model.RequestUsage{
+		RequestID: "req_unknown", SessionID: "s1", Tool: model.ToolClaudeCode,
+		Model: "claude-opus-99", Project: "demo", Timestamp: ts,
+		OutputTokens: 500_000,
+	}
+	noModel := model.RequestUsage{
+		RequestID: "req_nomodel", SessionID: "s1", Tool: model.ToolClaudeCode,
+		Model: "", Project: "demo", Timestamp: ts,
+		OutputTokens: 250_000,
+	}
+	if _, err := st.Insert(ctx, Batch{
+		Usage: []model.RequestUsage{priced, unknown, noModel},
+	}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	sum, err := st.Summarize(ctx)
+	if err != nil {
+		t.Fatalf("summarize must not fail on an unknown model: %v", err)
+	}
+	if len(sum.Projects) != 1 {
+		t.Fatalf("summary rows = %d, want 1", len(sum.Projects))
+	}
+	got := sum.Projects[0]
+
+	// Tokens are ground truth and include every request regardless of price.
+	if want := int64(1_750_000); got.TotalTokens() != want {
+		t.Errorf("total tokens = %d, want %d", got.TotalTokens(), want)
+	}
+	// Cost counts only the priced request: 1M output tokens at $25/MTok.
+	if math.Abs(got.CostUSD-25.0) > costEpsilon {
+		t.Errorf("cost = %v, want 25 (unpriced requests excluded, not zero-rated)", got.CostUSD)
+	}
+	if got.UnpricedRequests != 2 {
+		t.Errorf("unpriced requests = %d, want 2", got.UnpricedRequests)
+	}
+
+	wantUnpriced := map[string]int64{"claude-opus-99": 1, "": 1}
+	if len(sum.Unpriced) != len(wantUnpriced) {
+		t.Fatalf("unpriced models = %+v, want %d entries", sum.Unpriced, len(wantUnpriced))
+	}
+	for _, m := range sum.Unpriced {
+		want, ok := wantUnpriced[m.Model]
+		if !ok {
+			t.Errorf("unexpected unpriced model %q", m.Model)
+			continue
+		}
+		if m.Requests != want {
+			t.Errorf("unpriced %q requests = %d, want %d", m.Model, m.Requests, want)
+		}
+	}
+}
+
+// TestUsageByModelSplitsByModel guards the grain the metrics collector reads:
+// two models in one project must stay two rows, since cost depends on which.
+func TestUsageByModelSplitsByModel(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	ts := time.Unix(1_700_000_000, 0)
+	usage := func(id, modelID string, out int64) model.RequestUsage {
+		return model.RequestUsage{
+			RequestID: id, SessionID: "s1", Tool: model.ToolClaudeCode,
+			Model: modelID, Project: "demo", Timestamp: ts, OutputTokens: out,
+		}
+	}
+	if _, err := st.Insert(ctx, Batch{Usage: []model.RequestUsage{
+		usage("r1", "claude-opus-5", 1_000_000),
+		usage("r2", "claude-haiku-4-5", 1_000_000),
+		usage("r3", "claude-haiku-4-5", 1_000_000),
+	}}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	rows, err := st.UsageByModel(ctx)
+	if err != nil {
+		t.Fatalf("usage by model: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2 (one per model)", len(rows))
+	}
+
+	// ORDER BY tool, model, project — haiku sorts before opus.
+	if rows[0].Model != "claude-haiku-4-5" || rows[0].Requests != 2 {
+		t.Errorf("row 0 = %s/%d requests, want claude-haiku-4-5/2", rows[0].Model, rows[0].Requests)
+	}
+	if rows[1].Model != "claude-opus-5" || rows[1].Requests != 1 {
+		t.Errorf("row 1 = %s/%d requests, want claude-opus-5/1", rows[1].Model, rows[1].Requests)
+	}
+
+	// 2M Haiku output at $5/MTok plus 1M Opus output at $25/MTok. Blending
+	// the two models into one row would have priced all 3M tokens at a single
+	// rate — $15 at Haiku's, $75 at Opus's, neither of them right.
+	sum, err := st.Summarize(ctx)
+	if err != nil {
+		t.Fatalf("summarize: %v", err)
+	}
+	if want := 2*5.0 + 1*25.0; math.Abs(sum.TotalCostUSD()-want) > costEpsilon {
+		t.Errorf("total cost = %v, want %v", sum.TotalCostUSD(), want)
+	}
 }
 
 func TestSummarizeEmpty(t *testing.T) {
-	rows, err := openTestStore(t).Summarize(context.Background())
+	sum, err := openTestStore(t).Summarize(context.Background())
 	if err != nil {
 		t.Fatalf("summarize empty: %v", err)
 	}
-	if len(rows) != 0 {
-		t.Errorf("rows = %d, want 0", len(rows))
+	if len(sum.Projects) != 0 {
+		t.Errorf("rows = %d, want 0", len(sum.Projects))
+	}
+	if len(sum.Unpriced) != 0 {
+		t.Errorf("unpriced = %d, want 0", len(sum.Unpriced))
+	}
+	if sum.TotalCostUSD() != 0 {
+		t.Errorf("cost = %v, want 0", sum.TotalCostUSD())
 	}
 }
 

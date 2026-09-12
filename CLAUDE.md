@@ -251,9 +251,24 @@ new collector.
   columns (`cache_read`, `cache_write_5m`, `cache_write_1h`) even though
   `tokens_total` currently exports writes as one `cache_write` series — the
   data is unrecoverable once discarded, the label can widen later.
+- Messages Claude Code generated itself carry model `<synthetic>` and all-zero
+  usage — an API error or an interrupt, never an API call. Most have no
+  `requestId`, but **some do** (2 of 2,310 requests in a real tree). Detect
+  them by model + zero usage, not by a missing `requestId`: storing one
+  creates a `request_usage` row worth $0.00 with an empty model, which then
+  sits in `unpriced_turns_total` forever and teaches the reader to ignore the
+  one metric whose job is to say the cost estimate is low.
 - Cost estimates come from a static pricing table in `internal/pricing/`,
   which goes stale when providers change prices. Check it before trusting
-  cost numbers in a bug report.
+  cost numbers in a bug report. Cost is **never stored** — it is recomputed
+  from `request_usage` on every report and every scrape, so fixing a rate is
+  retroactive with no backfill. Do not add a `cost_usd` column: inserts are
+  `ON CONFLICT DO NOTHING`, so a re-scan after a price fix would update zero
+  rows and report no error.
+- Every cost figure is a **standard-rate** estimate. Fast mode (Opus 5 and
+  4.8 at $10/$50 rather than $5/$25) and `inference_geo: "us"` (1.1x on every
+  token category) both change the real bill and appear nowhere in the JSONL
+  usage object. That is what `estimated_` in the metric name carries.
 - `modernc.org/sqlite` is pure-Go (no cgo) — keep it that way so
   `CGO_ENABLED=0` cross-compilation keeps working. Don't swap in
   `mattn/go-sqlite3` without discussing it first.
