@@ -31,6 +31,11 @@ type ClaudeCode struct{}
 // itself (API errors, interrupts) rather than receiving from the API.
 const syntheticModel = "<synthetic>"
 
+// claudeCodeParserVersion is bumped whenever this parser reads the same log
+// line differently. Stored per file, it is what forces a re-read of logs an
+// older tokensight already marked as parsed. See Parser.Version.
+const claudeCodeParserVersion = 1
+
 // NewClaudeCode returns the Claude Code parser.
 func NewClaudeCode() *ClaudeCode { return &ClaudeCode{} }
 
@@ -42,6 +47,9 @@ func (c *ClaudeCode) LogDir(cfg *config.Config) string { return cfg.LogDir(model
 
 // LogFileGlob implements Parser.
 func (c *ClaudeCode) LogFileGlob() string { return "*.jsonl" }
+
+// Version implements Parser.
+func (c *ClaudeCode) Version() int { return claudeCodeParserVersion }
 
 // ccRecord is the subset of a Claude Code log line we read. Unknown fields
 // are ignored, so upstream additions do not break parsing.
@@ -112,8 +120,13 @@ func (c *ClaudeCode) ParseFile(r io.Reader, path string) (Result, error) {
 				// was truncated. Dropping it is safe — the next scan sees the
 				// completed line, and the record's UUID keeps the retry from
 				// double-counting.
+				//
+				// Flagged rather than counted as skipped: during a live session
+				// this is the expected state of the file, and only the caller
+				// knows whether the file has since stopped changing (which is
+				// what turns "mid-append" into a genuine truncation).
 				if !isBlank(line) {
-					res.skip(model.SkipTruncated)
+					res.PartialTail = true
 				}
 			} else {
 				c.parseLine(line, &res, usageSeen)
