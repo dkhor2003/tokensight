@@ -1,0 +1,25 @@
+# Grafana datasource provisioning.
+#
+# The uid is pinned rather than generated. The checked-in dashboard JSON
+# references this datasource by uid, and a generated one would differ on every
+# machine — which is exactly the "import the dashboard, then repoint every
+# panel at your datasource" manual step this milestone exists to avoid.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: tokensight-prometheus
+    type: prometheus
+    access: proxy
+    # Container-to-container over the compose network, so this works whether or
+    # not Prometheus is published to the host.
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      # Tells Grafana the real scrape interval so $__rate_interval resolves to
+      # something that can actually see two samples. Left unset it assumes 15s
+      # anyway, but stating it keeps the two files honest if one changes.
+      timeInterval: 15s
+      httpMethod: POST

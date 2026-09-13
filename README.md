@@ -32,7 +32,7 @@ _Coming soon._
 | CLI framework | [Cobra](https://github.com/spf13/cobra) |
 | Storage | SQLite via [`modernc.org/sqlite`](https://modernc.org/sqlite) (pure Go, no cgo) |
 | Metrics | [Prometheus `client_golang`](https://github.com/prometheus/client_golang) |
-| Dashboards | Grafana + Prometheus via Docker Compose _(planned)_ |
+| Dashboards | Grafana + Prometheus via Docker Compose |
 | Alerting | Prometheus Alertmanager _(planned)_ |
 
 ---
@@ -47,7 +47,7 @@ TokenSight is under active development. The table below reflects what works toda
 | `report` — cost and usage summary in your terminal | ✅ Available |
 | Cost estimation from a static pricing table | ✅ Available |
 | `watch` — incremental scanning + `/metrics` endpoint | ✅ Available |
-| Pre-provisioned Grafana dashboard (Docker Compose) | 🚧 Planned |
+| Pre-provisioned Grafana dashboard (Docker Compose) | ✅ Available |
 | Budget guardrails and Alertmanager rules | 🚧 Planned |
 | Codex log parsing | 🚧 Planned |
 
@@ -62,7 +62,7 @@ TokenSight is under active development. The table below reflects what works toda
 | **Go** | **1.25 or newer** | Only needed to build from source. The floor is set by `modernc.org/sqlite`, which requires Go 1.25 as of v1.58.0. |
 | **Operating system** | Linux, macOS, or Windows | Log directories are resolved from your home directory, so no paths are hardcoded. |
 | **At least one supported AI coding tool** | — | Currently Claude Code. TokenSight reads logs that already exist on your machine; it does not need API keys or network access. |
-| **Docker + Docker Compose** | _(optional)_ | Only required for the Grafana dashboard, which is not yet shipped. |
+| **Docker + Docker Compose** | _(optional)_ | Only required for the Grafana dashboard. Everything else — `scan`, `report`, `watch` — runs without it. |
 
 > **No database setup is required.** SQLite is embedded in the binary, and the database file is created automatically on first run.
 
@@ -206,6 +206,42 @@ tokensight watch --active-window 30m
 
 Run `tokensight <command> --help` for the full flag list.
 
+### 4. View the dashboard
+
+The Grafana dashboard is pre-provisioned — there is no dashboard to import and no datasource to wire up.
+
+**`tokensight watch` must already be running on the host**, because Prometheus scrapes it at `host.docker.internal:9477`. It stays on the host rather than in a container so it can read your log directories and database without bind-mounting your home directory into a container.
+
+```bash
+tokensight watch                                  # terminal 1 — leave running
+docker compose -f docker/docker-compose.yml up -d # terminal 2
+```
+
+Then open **<http://localhost:3000>**. It lands directly on the dashboard, with no login prompt.
+
+| Service | URL | Notes |
+| --- | --- | --- |
+| Grafana | <http://localhost:3000> | Anonymous read access. Sign in as `admin` / `admin` to edit. |
+| Prometheus | <http://localhost:9090> | Useful for checking the scrape target is `UP`. |
+
+Both ports bind to `127.0.0.1` only, so nothing is reachable from your network.
+
+```bash
+docker compose -f docker/docker-compose.yml down    # stop
+docker compose -f docker/docker-compose.yml down -v # stop and discard scraped history
+```
+
+#### Reading the two halves of the dashboard
+
+The dashboard mixes two different time semantics, which the row headings spell out, because the counters and Prometheus disagree about how much history exists:
+
+- **Totals, Breakdown and Distributions** read the counters directly. Because every counter is recomputed from SQLite on each scrape, these are **all-time** figures covering your entire log history, and they populate on the very first scrape. They ignore the time picker, and they should agree with `tokensight report`.
+- **Trend** uses `rate()` and `increase()` over what Prometheus has actually scraped. These follow the time picker, and they are **empty on a fresh stack** until a few scrape intervals have gone by. That is not a bug — Prometheus only holds samples it collected itself, and it cannot retroactively ingest the months of history already in SQLite.
+
+The headline **Estimated usage value at API rates** panel is not a bill — see [A note on cost accuracy](#a-note-on-cost-accuracy) before reading anything into the number, especially on a Pro or Max subscription.
+
+**Exporter health** is the row that keeps the rest honest. A parser broken by an upstream log-format change produces a flat, plausible-looking dashboard that is indistinguishable from a quiet week. If `Unpriced requests` is above zero your spend is undercounted; if `Last successful parse` is climbing, nothing is being ingested at all.
+
 ### Exported metrics
 
 All metrics are prefixed `tokensight_` and computed from SQLite on every scrape, so counters stay monotonic across restarts.
@@ -229,7 +265,17 @@ The last three exist so a parser broken by an upstream log-format change doesn't
 
 ## A note on cost accuracy
 
-Every cost figure is an **estimate at standard published rates**, computed from a static pricing table. Two things that change your real bill do not appear anywhere in the logs and are therefore not reflected:
+### These numbers are not a bill
+
+Every dollar figure TokenSight reports is **estimated value at standard pay-as-you-go API rates** — what your usage *would* have cost if you had bought it through the Claude API.
+
+**If you use Claude Code through a Claude Pro or Max subscription, you are not charged per token.** You pay a flat subscription fee and your usage is governed by usage limits. TokenSight cannot see how you are billed — nothing in the logs records it — so it prices every token at published API rates regardless. Read the number as the value your subscription covered, not as an amount owed.
+
+The figure is often surprisingly large, and that is expected rather than alarming: agentic coding is dominated by **cache reads**, where the agent re-reads context it already built. Those are the cheapest tokens per unit ($0.50/MTok on Opus 5) but easily 95%+ of the volume, so they add up while costing little each.
+
+### What the estimate does not capture
+
+Two things that change a real API bill do not appear anywhere in the logs and are therefore not reflected:
 
 - **Fast mode**, which is billed at a higher rate than standard.
 - **`inference_geo: "us"`**, which applies a multiplier to every token category.

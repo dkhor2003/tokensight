@@ -1,0 +1,21 @@
+# Dashboard provisioning.
+#
+# allowUiUpdates is true so you can drag a panel around while exploring without
+# Grafana refusing the edit. Those edits live in Grafana's own volume and are
+# overwritten whenever this file's JSON changes on disk — the repo is the
+# source of truth, the UI is a scratchpad. Save anything worth keeping back to
+# docker/grafana/provisioning/dashboards/.
+
+apiVersion: 1
+
+providers:
+  - name: tokensight
+    orgId: 1
+    folder: Tokensight
+    type: file
+    disableDeletion: false
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/provisioning/dashboards
+      foldersFromFilesStructure: false

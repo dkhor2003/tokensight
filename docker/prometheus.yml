@@ -1,0 +1,29 @@
+# Prometheus config for the local tokensight stack.
+#
+# `tokensight watch` runs on the HOST, not in a container: it needs to read
+# ~/.claude/projects and ~/.local/share/tokensight/tokensight.db, and bind
+# mounting a user's home directory into a container to avoid that trade is a
+# worse deal than reaching back out to the host.
+#
+# host.docker.internal is provided automatically by Docker Desktop. On plain
+# Docker Engine for Linux it does not exist, which is why the compose file adds
+# an extra_hosts entry mapping it to host-gateway. Harmless under Desktop,
+# required everywhere else.
+
+global:
+  # Matches the 15s default of `tokensight watch --interval`. Scraping faster
+  # than the database is refreshed just resamples the same numbers.
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    monitor: tokensight
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+scrape_configs:
+  - job_name: tokensight
+    static_configs:
+      - targets: ["host.docker.internal:9477"]
+        labels:
+          instance: localhost:9477

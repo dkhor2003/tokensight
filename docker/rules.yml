@@ -1,0 +1,37 @@
+# Recording rules.
+#
+# CLAUDE.md draws the line: burn rate and cache hit ratio are PromQL, not
+# metrics, so they do not get collectors. They DO get recording rules, because
+# each is read by more than one panel and M5's budget alert will read the same
+# expression again. Computing a threshold twice in two places is how a gauge
+# and an alert end up disagreeing about whether you are over budget.
+#
+# Both rules only have data from the moment Prometheus starts evaluating them.
+# That is inherent: the counters they read are all-time totals recomputed from
+# SQLite, but Prometheus only holds the samples it actually scraped. The
+# dashboard keeps these on a row labelled as such, separate from the all-time
+# totals read straight off the counter.
+
+groups:
+  - name: tokensight
+    interval: 30s
+    rules:
+      # Spend rate in USD per HOUR, not per second. rate() returns a per-second
+      # value, which for a tool that costs a few dollars a day renders as
+      # 0.0000xx and is unreadable on a panel; the *3600 puts it in the unit a
+      # person actually budgets in.
+      - record: tokensight:estimated_cost_usd:burn_rate_1h
+        expr: sum by (tool, model, project) (rate(tokensight_estimated_cost_usd_total[1h])) * 3600
+
+      # Cache reads as a share of all cache traffic. clamp_min keeps the
+      # denominator off zero: a project with no cache activity would otherwise
+      # produce 0/0 = NaN, and Prometheus drops NaN series, so the panel would
+      # show a gap that reads as "exporter down" rather than "nothing cached".
+      - record: tokensight:cache_hit_ratio
+        expr: |
+          sum by (tool, project) (rate(tokensight_tokens_total{type="cache_read"}[1h]))
+          /
+          clamp_min(
+            sum by (tool, project) (rate(tokensight_tokens_total{type=~"cache_read|cache_write"}[1h])),
+            1e-9
+          )
