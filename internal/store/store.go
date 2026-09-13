@@ -69,6 +69,17 @@ type Batch struct {
 	Turns     []model.Turn
 	Usage     []model.RequestUsage
 	ToolCalls []model.ToolCall
+
+	// File, when set, records that this file has been parsed — its size and
+	// mtime for change detection, its skipped-line counts for the health
+	// metrics.
+	//
+	// It travels with the rows rather than being written separately so the two
+	// commit atomically. Written after the rows and it could be lost on a
+	// crash, costing only a redundant re-parse; written before, or in its own
+	// transaction, a crash in between would leave the file marked done with its
+	// rows missing — and change detection would never look at it again.
+	File *FileState
 }
 
 // InsertResult reports what a batch actually changed, which is how `scan`
@@ -156,6 +167,12 @@ func (s *Store) Insert(ctx context.Context, b Batch) (InsertResult, error) {
 		}
 		n, _ := r.RowsAffected()
 		res.ToolCallsInserted += n
+	}
+
+	if b.File != nil {
+		if err := upsertFileState(ctx, tx, *b.File); err != nil {
+			return res, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

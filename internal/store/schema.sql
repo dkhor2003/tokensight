@@ -65,3 +65,53 @@ CREATE TABLE IF NOT EXISTS tool_calls (
 
 CREATE INDEX IF NOT EXISTS idx_tool_calls_tool_agent ON tool_calls (tool, agent_tool);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_turn ON tool_calls (turn_uuid);
+
+-- tokensight schema — v2
+--
+-- Exporter health. The three tables above answer "what did the logs say"; the
+-- two below answer "did we actually read them recently, and what could we not
+-- read" — which is the difference between a flat dashboard that means no spend
+-- and one that means the parser broke.
+
+-- One row per log file we have parsed.
+--
+-- Two jobs. It is the source of tokensight_log_lines_skipped_total, and it is
+-- what lets `watch` re-parse only files that changed instead of re-reading
+-- months of history every poll.
+--
+-- UPSERT semantics are REPLACE, not accumulate: re-parsing a file re-observes
+-- the same bad lines, so adding would inflate the skip counter on every pass.
+-- The consequence is that the counter is not strictly monotonic — deleting or
+-- rotating away a log file lowers the sum, which Prometheus reads as a counter
+-- reset. That is the same shape as a process restart, which every counter here
+-- already survives, and it is the cheaper trade against double-counting.
+--
+-- `path` is a column and never a metric label: it is high-cardinality and
+-- leaks the user's filesystem layout.
+CREATE TABLE IF NOT EXISTS scan_files (
+    path                   TEXT PRIMARY KEY,
+    tool                   TEXT    NOT NULL,
+    size                   INTEGER NOT NULL,  -- as of the moment BEFORE parsing
+    mtime                  INTEGER NOT NULL,  -- likewise; see store.Batch.File
+    parsed_at              INTEGER NOT NULL,  -- diagnostic only, not a metric
+    parser_version         INTEGER NOT NULL DEFAULT 1,
+    skipped_malformed      INTEGER NOT NULL DEFAULT 0,
+    skipped_unknown_schema INTEGER NOT NULL DEFAULT 0,
+    partial_tail           INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_scan_files_tool ON scan_files (tool);
+
+-- One row per tool: when a full pass over its log dir last completed without
+-- error.
+--
+-- Separate from scan_files.parsed_at on purpose. Once `watch` skips unchanged
+-- files, an idle hour parses no files at all, so MAX(parsed_at) would go stale
+-- while the exporter is perfectly healthy — and
+-- tokensight_last_successful_parse_timestamp_seconds would report a broken
+-- parser every time the user stopped typing. This column tracks liveness of
+-- the pass, not of any one file.
+CREATE TABLE IF NOT EXISTS parse_state (
+    tool    TEXT PRIMARY KEY,
+    last_ok INTEGER NOT NULL
+);
