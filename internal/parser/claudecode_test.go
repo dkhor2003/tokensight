@@ -34,6 +34,7 @@ func TestClaudeCodeParseFile(t *testing.T) {
 		wantIgnored   int
 		wantTokens    int64
 		wantSkipped   map[string]int
+		wantPartial   bool
 	}{
 		{
 			name:          "real session collapses repeated usage blocks",
@@ -44,6 +45,7 @@ func TestClaudeCodeParseFile(t *testing.T) {
 			wantIgnored:   1,
 			wantTokens:    sessionCorrectTokens,
 			wantSkipped:   map[string]int{},
+			wantPartial:   false,
 		},
 		{
 			name:          "bad lines are counted, not fatal",
@@ -56,10 +58,13 @@ func TestClaudeCodeParseFile(t *testing.T) {
 			wantSkipped: map[string]int{
 				model.SkipMalformed:     1, // truncated JSON mid-line
 				model.SkipUnknownSchema: 2, // missing uuid; real usage with no requestId
-				model.SkipTruncated:     1, // final line still being appended
 				// Neither synthetic record is here: zero-token local messages
 				// are a normal, silent no-op.
 			},
+			// The final line has no newline yet. Reported as a flag, not as a
+			// skipped line: while a session is live this is the normal state of
+			// its log, and counting it would make the skip counter flap.
+			wantPartial: true,
 		},
 	}
 
@@ -97,6 +102,9 @@ func TestClaudeCodeParseFile(t *testing.T) {
 				if _, ok := tt.wantSkipped[reason]; !ok {
 					t.Errorf("unexpected skip reason %s = %d", reason, got)
 				}
+			}
+			if res.PartialTail != tt.wantPartial {
+				t.Errorf("PartialTail = %v, want %v", res.PartialTail, tt.wantPartial)
 			}
 		})
 	}

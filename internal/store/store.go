@@ -69,6 +69,17 @@ type Batch struct {
 	Turns     []model.Turn
 	Usage     []model.RequestUsage
 	ToolCalls []model.ToolCall
+
+	// File, when set, records that this file has been parsed — its size and
+	// mtime for change detection, its skipped-line counts for the health
+	// metrics.
+	//
+	// It travels with the rows rather than being written separately so the two
+	// commit atomically. Written after the rows and it could be lost on a
+	// crash, costing only a redundant re-parse; written before, or in its own
+	// transaction, a crash in between would leave the file marked done with its
+	// rows missing — and change detection would never look at it again.
+	File *FileState
 }
 
 // InsertResult reports what a batch actually changed, which is how `scan`
@@ -158,6 +169,12 @@ func (s *Store) Insert(ctx context.Context, b Batch) (InsertResult, error) {
 		res.ToolCallsInserted += n
 	}
 
+	if b.File != nil {
+		if err := upsertFileState(ctx, tx, *b.File); err != nil {
+			return res, err
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return res, fmt.Errorf("commit: %w", err)
 	}
@@ -193,11 +210,11 @@ type ModelUsage struct {
 // Cost is not selected here and is not stored anywhere. It is multiplied in
 // by the caller from internal/pricing, which is safe at this grain because
 // cost is linear in every token term — see pricing.Tokens.
-func (s *Store) UsageByModel(ctx context.Context) ([]ModelUsage, error) {
+func (s *Snapshot) UsageByModel(ctx context.Context) ([]ModelUsage, error) {
 	// ORDER BY, not just GROUP BY: SQLite does not promise group order, and
 	// "scan twice, diff the report" is the idempotency check this project
 	// leans on. Deterministic row order makes that diff meaningful.
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.q.QueryContext(ctx, `
 		SELECT tool, model, project,
 		       COUNT(*)                        AS requests,
 		       COALESCE(SUM(input_tokens), 0),
@@ -304,12 +321,17 @@ func (s Summary) TotalCostUSD() float64 {
 // token sums — the classic way this kind of report goes quietly wrong. Three
 // indexed scans over a local SQLite file is the cheaper mistake.
 //
+// A Snapshot method, not a Store one: the three aggregates are read at three
+// different moments, and outside a shared transaction a concurrent `watch`
+// commit between them would produce a report whose session count came from a
+// different instant than its token totals.
+//
 // Cost of growth: the usage scan is the one that grows with history. It is
 // covered by idx_usage_tool_project_ts and aggregates in SQLite rather than
 // shipping rows to Go, so /metrics can call this per scrape. If a future
 // change makes it a full table scan over months of sessions, this is the
 // query to put behind a rollup table.
-func (s *Store) Summarize(ctx context.Context) (Summary, error) {
+func (s *Snapshot) Summarize(ctx context.Context) (Summary, error) {
 	var sum Summary
 
 	usage, err := s.UsageByModel(ctx)
@@ -361,7 +383,7 @@ func (s *Store) Summarize(ctx context.Context) (Summary, error) {
 
 	// Distinct sessions per (tool, project) — from turns, because a session
 	// with no assistant request still happened.
-	sessRows, err := s.db.QueryContext(ctx, `
+	sessRows, err := s.q.QueryContext(ctx, `
 		SELECT tool, project, COUNT(DISTINCT session_id)
 		FROM turns GROUP BY tool, project ORDER BY tool, project`)
 	if err != nil {
@@ -389,7 +411,7 @@ func (s *Store) Summarize(ctx context.Context) (Summary, error) {
 	// Tool calls join through turns to reach project; tool_calls itself
 	// carries only `tool`, since project would be a third denormalized column
 	// serving nothing but this one report row.
-	callRows, err := s.db.QueryContext(ctx, `
+	callRows, err := s.q.QueryContext(ctx, `
 		SELECT t.tool, t.project, COUNT(*)
 		FROM tool_calls c JOIN turns t ON t.uuid = c.turn_uuid
 		GROUP BY t.tool, t.project ORDER BY t.tool, t.project`)
@@ -426,6 +448,32 @@ func (s *Store) Summarize(ctx context.Context) (Summary, error) {
 		sum.Unpriced = append(sum.Unpriced, *unpriced[k])
 	}
 	return sum, nil
+}
+
+// Summarize returns per-(tool, project) totals with estimated cost, read from
+// a single consistent snapshot.
+func (s *Store) Summarize(ctx context.Context) (Summary, error) {
+	var sum Summary
+	err := s.View(ctx, func(snap *Snapshot) error {
+		var err error
+		sum, err = snap.Summarize(ctx)
+		return err
+	})
+	return sum, err
+}
+
+// UsageByModel returns token totals grouped by tool, model and project.
+//
+// Convenience wrapper for callers that need exactly this one aggregate; a
+// caller reading several must use View so they share a snapshot.
+func (s *Store) UsageByModel(ctx context.Context) ([]ModelUsage, error) {
+	var out []ModelUsage
+	err := s.View(ctx, func(snap *Snapshot) error {
+		var err error
+		out, err = snap.UsageByModel(ctx)
+		return err
+	})
+	return out, err
 }
 
 // CountRows returns the row count of a known table, for tests and `scan`

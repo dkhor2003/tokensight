@@ -1,49 +1,261 @@
 # TokenSight
 
-## Problem
-People running Claude Code, Codex, Cursor, etc. daily have no unified, cross-tool view of spend and usage, and no way to catch a runaway session before it blows past budget. A couple of local-first tools already exist for single tools (Codex-only, or Claude Code + Codex combined) — the gap is cross-tool aggregation, budget guardrails, and team rollups.
+A local-first CLI that turns your AI coding tool session logs into trustworthy cost, token and usage metrics — built for developers who run Claude Code (and soon Codex) daily and want to know where their spend is going before the bill arrives.
 
+Everything runs on your machine. Logs are parsed into a local SQLite database, exposed as Prometheus metrics, and visualized in a pre-provisioned Grafana dashboard. **No data ever leaves your computer.**
 
-## Usefulness
-Parses local log/session files from multiple AI coding tools, normalizes into SQLite, and gives real-time cost/token visibility. The Grafana layer is a natural fit here since usage is genuinely time-series data — token burn rate, cost per session, cost per project — and alerting (via Prometheus Alertmanager) can actually notify you before you overspend, which is something none of the existing single-tool dashboards do.
+---
 
-## Differentiation
-Differentiation: Existing tools are single-vendor (Codex-only, or Claude+Codex). Cross-tool normalization (Claude Code, Codex, and ideally Cursor) plus active alerting (not just passive dashboards) plus optional team-level rollup for shared API keys is unclaimed territory.
+## Demo
 
-## Metrics
-Metrics worth tracking:
-- tokens_total (counter, labeled by tool, model, project, and type: input/output/cached)
-- estimated_cost_usd_total (counter, same label set)
-- session_duration_seconds (histogram)
-- active_sessions (gauge, real-time)
-- Alertmanager rule: estimated_cost_usd_total rate exceeding a configurable weekly/daily threshold
+<!-- TODO: add a screenshot or GIF of the Grafana dashboard and/or `tokensight report`. -->
 
-## Tech Stack:
-- Language: Go
-- Storage: SQLite, with a normalized schema (sessions, messages/turns, tool_source) so cross-tool queries are easy
-- Log sources: ~/.claude/projects/**/*.jsonl, ~/.codex/sessions/**/*.jsonl (both JSONL formats already documented by existing tools — you'd follow the same parsing conventions), plus Cursor's local storage if you want to be first to cover it
-- Metrics exposure: /metrics endpoint updated on a short poll interval (watch the log dirs for new files/append events, e.g. via watchdog in Python)
-- Docker Compose services: prometheus, grafana, and this one specifically benefits from alertmanager for the budget-guardrail feature — genuinely useful and differentiating, not just decorative.
-```yaml
-# docker-compose.yml (shared shape across all three projects)
-services:
-  prometheus:
-    image: prom/prometheus
-    volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml
-    ports:
-      - "9090:9090"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"  # lets Prometheus scrape the host's /metrics endpoint
+_Coming soon._
 
-  grafana:
-    image: grafana/grafana
-    volumes:
-      - ./grafana/provisioning:/etc/grafana/provisioning  # pre-baked datasource + dashboard JSON
-    ports:
-      - "3000:3000"
-    depends_on:
-      - prometheus
+---
+
+## Features
+
+- **Accurate token accounting.** Claude Code writes one log record per content block and repeats the full usage object on every one of them. TokenSight attributes usage once per API request, avoiding a measured **1.83x overcount** of tokens and cost.
+- **Idempotent scanning.** Re-running `scan` over the same logs inserts nothing new. Deduplication is enforced by database primary keys, not by application logic, so a re-scan can never double-count your spend.
+- **Cost estimation that ages well.** Cost is never stored — it is recomputed from a static pricing table on every report and every scrape, so correcting a stale rate retroactively fixes all historical numbers with no backfill.
+- **Honest about what it doesn't know.** A model with no known rate is reported separately rather than being silently counted as free.
+- **Prometheus metrics.** A `/metrics` endpoint computed from SQLite on every scrape, including exporter-health metrics so a broken parser never looks like "no spend".
+- **Incremental watching.** `watch` re-reads only log files that actually changed, and correctly handles files being appended to by a live session.
+- **Single static binary.** Pure Go with no cgo, so `CGO_ENABLED=0` cross-compilation works out of the box.
+
+### Tech stack
+
+| Layer | Technology |
+| --- | --- |
+| Language | Go 1.25+ |
+| CLI framework | [Cobra](https://github.com/spf13/cobra) |
+| Storage | SQLite via [`modernc.org/sqlite`](https://modernc.org/sqlite) (pure Go, no cgo) |
+| Metrics | [Prometheus `client_golang`](https://github.com/prometheus/client_golang) |
+| Dashboards | Grafana + Prometheus via Docker Compose _(planned)_ |
+| Alerting | Prometheus Alertmanager _(planned)_ |
+
+---
+
+## Project status
+
+TokenSight is under active development. The table below reflects what works today.
+
+| Capability | Status |
+| --- | --- |
+| Claude Code log parsing → SQLite | ✅ Available |
+| `report` — cost and usage summary in your terminal | ✅ Available |
+| Cost estimation from a static pricing table | ✅ Available |
+| `watch` — incremental scanning + `/metrics` endpoint | ✅ Available |
+| Pre-provisioned Grafana dashboard (Docker Compose) | 🚧 Planned |
+| Budget guardrails and Alertmanager rules | 🚧 Planned |
+| Codex log parsing | 🚧 Planned |
+
+---
+
+## Getting started
+
+### Prerequisites
+
+| Requirement | Version | Notes |
+| --- | --- | --- |
+| **Go** | **1.25 or newer** | Only needed to build from source. The floor is set by `modernc.org/sqlite`, which requires Go 1.25 as of v1.58.0. |
+| **Operating system** | Linux, macOS, or Windows | Log directories are resolved from your home directory, so no paths are hardcoded. |
+| **At least one supported AI coding tool** | — | Currently Claude Code. TokenSight reads logs that already exist on your machine; it does not need API keys or network access. |
+| **Docker + Docker Compose** | _(optional)_ | Only required for the Grafana dashboard, which is not yet shipped. |
+
+> **No database setup is required.** SQLite is embedded in the binary, and the database file is created automatically on first run.
+
+Check your Go version:
+
+```bash
+go version   # must report go1.25.0 or newer
 ```
 
-With `prometheus.yml` pointing its scrape target at host.docker.internal:<your-tool's-port>.
+### Installation
+
+**Build from source:**
+
+```bash
+git clone https://github.com/dkhor2003/tokensight.git
+cd tokensight
+go build -o bin/tokensight ./cmd/tokensight
+```
+
+The binary is then at `./bin/tokensight`. Move it somewhere on your `PATH` to run it as `tokensight`:
+
+```bash
+sudo mv bin/tokensight /usr/local/bin/
+```
+
+Once this repository is public, `go install` will also work:
+
+```bash
+go install github.com/dkhor2003/tokensight/cmd/tokensight@latest
+```
+
+To cross-compile a fully static binary for another platform:
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/tokensight ./cmd/tokensight
+```
+
+Verify the installation:
+
+```bash
+tokensight --version
+```
+
+### Configuration
+
+TokenSight works with zero configuration. Every path below has a sensible default and can be overridden with an environment variable — useful if you keep logs in a non-standard location or want to analyze an archived log tree without touching your live one.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `TOKENSIGHT_CLAUDE_CODE_LOG_DIR` | `~/.claude/projects` | Where Claude Code session logs are read from. |
+| `TOKENSIGHT_CODEX_LOG_DIR` | `~/.codex/sessions` | Where Codex session logs are read from _(parser not yet implemented)_. |
+| `TOKENSIGHT_DB` | `~/.local/share/tokensight/tokensight.db` | Where the SQLite database is stored. |
+
+There is no `.env` file. Set these in your shell, or inline for a single command:
+
+```bash
+# Analyze an archived log tree without touching your live database
+TOKENSIGHT_CLAUDE_CODE_LOG_DIR=/backups/claude-logs \
+TOKENSIGHT_DB=/tmp/archive.db \
+  tokensight scan
+```
+
+The `--db` flag overrides both the default and `TOKENSIGHT_DB`:
+
+```bash
+tokensight scan --db ./local.db
+```
+
+**A missing log directory is not an error.** If you don't have a given tool installed, TokenSight reports that the directory was not found and exits successfully — so "no data" is never silently mistaken for "no spend".
+
+---
+
+## Usage
+
+### 1. Scan your logs
+
+```bash
+tokensight scan
+```
+
+```
+TOOL         FILES  UNCHANGED  NEW TURNS  NEW REQUESTS  NEW TOOL CALLS  SKIPPED
+claude-code  24     0          5631       1903          2008            0
+
+scanned in 1.168s
+```
+
+`scan` is safe to run as often as you like — re-running it inserts nothing new. Files whose size and modification time haven't changed are skipped without being re-read, which makes repeat scans roughly 20x faster. Use `--full` to force a complete re-parse:
+
+```bash
+tokensight scan --full
+```
+
+### 2. Read the summary
+
+```bash
+tokensight report
+```
+
+```
+TOOL         PROJECT     SESSIONS  REQUESTS  TOOL CALLS  INPUT  OUTPUT     CACHE R     CACHE W    TOTAL       EST. COST
+claude-code  api-server  12        939       987         1,878  1,244,240  150,925,594 3,074,603  155,246,315 $137.32
+claude-code  web-client  7         436       459         872    533,593    62,948,282  1,797,156  65,279,903  $62.79
+claude-code  docs-site   5         14        16          28     3,423      1,175,673   24,499     1,203,623   $0.92
+
+ALL                      24        1389      1462        2,778  1,781,256  215,049,549 4,896,258  221,729,841 $201.03
+
+Estimated cost $201.03 at standard published rates. Fast mode and US-only
+inference bill higher and are not visible in the logs.
+```
+
+Token counts come from request-level rows, so the totals match what an API bill would count — not the number of log records.
+
+### 3. Serve metrics
+
+```bash
+tokensight watch
+```
+
+```
+serving metrics on http://[::]:9477/metrics, scanning every 15s
+```
+
+`watch` re-scans your log directories on an interval and serves Prometheus metrics on port `9477`. It handles log files that are actively being written: a trailing partial line is left for the next pass, and records deduplicate on their UUID so re-reading a growing file never double-counts.
+
+Scrape it directly to see what is exported:
+
+```bash
+curl -s localhost:9477/metrics | grep '^tokensight_'
+```
+
+Useful flags:
+
+```bash
+# Listen on a different address and poll more frequently
+tokensight watch --listen 127.0.0.1:9500 --interval 5s
+
+# Treat a session as active if it logged anything in the last 30 minutes
+tokensight watch --active-window 30m
+```
+
+Run `tokensight <command> --help` for the full flag list.
+
+### Exported metrics
+
+All metrics are prefixed `tokensight_` and computed from SQLite on every scrape, so counters stay monotonic across restarts.
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `tokensight_tokens_total` | counter | `tool`, `model`, `project`, `type` |
+| `tokensight_estimated_cost_usd_total` | counter | `tool`, `model`, `project` |
+| `tokensight_session_duration_seconds` | histogram | `tool`, `project` |
+| `tokensight_session_cost_usd` | histogram | `tool`, `project` |
+| `tokensight_turn_tokens` | histogram | `tool`, `model` |
+| `tokensight_active_sessions` | gauge | `tool`, `project` |
+| `tokensight_tool_calls_total` | counter | `tool`, `agent_tool` |
+| `tokensight_last_successful_parse_timestamp_seconds` | gauge | `tool` |
+| `tokensight_log_lines_skipped_total` | counter | `tool`, `reason` |
+| `tokensight_unpriced_turns_total` | counter | `tool`, `model` |
+
+The last three exist so a parser broken by an upstream log-format change doesn't look identical to "no spend".
+
+---
+
+## A note on cost accuracy
+
+Every cost figure is an **estimate at standard published rates**, computed from a static pricing table. Two things that change your real bill do not appear anywhere in the logs and are therefore not reflected:
+
+- **Fast mode**, which is billed at a higher rate than standard.
+- **`inference_geo: "us"`**, which applies a multiplier to every token category.
+
+If a cost number looks wrong, the pricing table is the first place to check. A model ID with no known rate is never counted as free — it is reported separately, and surfaced through `tokensight_unpriced_turns_total`.
+
+---
+
+## Development
+
+```bash
+# Run the full test suite
+go test ./...
+
+# Run a single package while iterating
+go test ./internal/parser/... -run TestClaudeCode
+
+# Lint and vet
+golangci-lint run
+go vet ./...
+```
+
+Contributions are welcome. Please run `gofmt`, `go vet ./...` and the full test suite before opening a pull request.
+
+---
+
+## License
+
+Released under the **MIT License**. See [LICENSE](LICENSE) for the full text.

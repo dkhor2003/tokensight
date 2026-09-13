@@ -25,6 +25,18 @@ type Parser interface {
 	// LogFileGlob matches log files within LogDir, e.g. "*.jsonl".
 	LogFileGlob() string
 
+	// Version is bumped whenever this parser's output changes for the same
+	// input — a new field read, a fixed misattribution, a widened schema.
+	//
+	// It exists because `watch` and `scan` skip files whose size and mtime
+	// have not moved since the last parse. A pricing fix is retroactive (cost
+	// is recomputed from stored tokens), but a PARSER fix is not: without a
+	// version, upgrading tokensight would leave every previously-read file
+	// marked done and silently keep the old, wrong rows forever. Bumping this
+	// makes the next scan re-read those files, where the UUID and request-ID
+	// primary keys make the correction idempotent.
+	Version() int
+
 	// ParseFile reads one log file to EOF.
 	//
 	// It returns an error only for I/O failures. Bad *content* — an
@@ -56,6 +68,18 @@ type Result struct {
 	// "records we chose not to store" never looks like "records we failed to
 	// understand" on the dashboard.
 	Ignored int
+
+	// PartialTail reports that the file ended mid-record: the last line had
+	// no terminating newline.
+	//
+	// Deliberately NOT a Skipped reason. While a session is live this is the
+	// normal state of its log — the writer is mid-append — and counting it as
+	// model.SkipTruncated would make that counter flap 0 -> 1 -> 0 on every
+	// active session, which turns increase() into noise and trains the reader
+	// to ignore the metric. The caller stores this flag alongside the file's
+	// mtime, and it is only reported as `truncated` once the file has stopped
+	// changing, at which point the line really will never complete.
+	PartialTail bool
 }
 
 // skip records a dropped line under a closed-set reason.
@@ -72,6 +96,7 @@ func (r *Result) Merge(o Result) {
 	r.Usage = append(r.Usage, o.Usage...)
 	r.ToolCalls = append(r.ToolCalls, o.ToolCalls...)
 	r.Ignored += o.Ignored
+	r.PartialTail = r.PartialTail || o.PartialTail
 	for reason, n := range o.Skipped {
 		if r.Skipped == nil {
 			r.Skipped = map[string]int{}
