@@ -12,6 +12,42 @@ import (
 	"github.com/dkhor2003/tokensight/internal/pricing"
 )
 
+// Snapshot is a consistent read view of the database.
+//
+// Every read for one report or one scrape goes through a single Snapshot, and
+// therefore a single SQLite read transaction. Without it each query runs in its
+// own implicit transaction, so a scan committing between two of them yields a
+// response that mixes pre- and post-commit data — observed in practice as
+// tokensight_estimated_cost_usd_total and tokensight_session_cost_usd_sum
+// disagreeing by one request's worth of spend on a project that was being
+// written to at that moment. Small and self-correcting, but this tool exists to
+// produce numbers worth alerting on.
+//
+// In WAL mode a reader does not block a writer, so holding the snapshot costs
+// the writer nothing beyond the connection itself.
+type Snapshot struct {
+	q *sql.Tx
+}
+
+// View runs fn against a consistent read view.
+//
+// Every read inside fn MUST go through the Snapshot. The pool is pinned to one
+// connection, which the transaction holds for the duration — a call back to a
+// *Store method inside fn would wait for a connection that cannot be released
+// until fn returns.
+func (s *Store) View(ctx context.Context, fn func(*Snapshot) error) error {
+	// DEFERRED (SQLite's default): the read snapshot is taken at the first
+	// query rather than at BEGIN, so an idle transaction never pins an old WAL
+	// frame.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin read transaction: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // read-only; nothing to commit
+
+	return fn(&Snapshot{q: tx})
+}
+
 // HistogramData is one label set's worth of observations, already bucketed.
 //
 // Buckets are cumulative and keyed by upper bound — the shape
@@ -50,7 +86,7 @@ type ToolModelHistogram struct {
 //
 // Duration is MAX(ts) - MIN(ts) over the session's records, so a session with
 // a single record contributes a legitimate zero rather than being dropped.
-func (s *Store) SessionDurations(ctx context.Context, bounds []float64) ([]ToolProjectHistogram, error) {
+func (s *Snapshot) SessionDurations(ctx context.Context, bounds []float64) ([]ToolProjectHistogram, error) {
 	sel, args := bucketColumns("dur", bounds)
 	query := `
 		SELECT tool, project, COUNT(*), COALESCE(SUM(dur), 0)` + sel + `
@@ -62,7 +98,7 @@ func (s *Store) SessionDurations(ctx context.Context, bounds []float64) ([]ToolP
 		GROUP BY tool, project
 		ORDER BY tool, project`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query session durations: %w", err)
 	}
@@ -93,7 +129,7 @@ func (s *Store) SessionDurations(ctx context.Context, bounds []float64) ([]ToolP
 // contract) the observation is one API REQUEST, not one log record. Records
 // repeat their request's usage block, so a per-record histogram would show a
 // distribution roughly 1.83x too dense at every bucket.
-func (s *Store) TurnTokens(ctx context.Context, bounds []float64) ([]ToolModelHistogram, error) {
+func (s *Snapshot) TurnTokens(ctx context.Context, bounds []float64) ([]ToolModelHistogram, error) {
 	sel, args := bucketColumns("total", bounds)
 	query := `
 		SELECT tool, COALESCE(model, ''), COUNT(*), COALESCE(SUM(total), 0)` + sel + `
@@ -106,7 +142,7 @@ func (s *Store) TurnTokens(ctx context.Context, bounds []float64) ([]ToolModelHi
 		GROUP BY tool, model
 		ORDER BY tool, model`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query turn tokens: %w", err)
 	}
@@ -149,8 +185,8 @@ type SessionModelUsage struct {
 // history, at O(sessions x models) rows. On a local log tree that is thousands
 // of rows, which is cheap; if it stops being cheap, this is the query to put
 // behind a per-session rollup table rather than the ones above.
-func (s *Store) UsageBySessionModel(ctx context.Context) ([]SessionModelUsage, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func (s *Snapshot) UsageBySessionModel(ctx context.Context) ([]SessionModelUsage, error) {
+	rows, err := s.q.QueryContext(ctx, `
 		SELECT session_id, tool, project, COALESCE(model, ''),
 		       COALESCE(SUM(input_tokens), 0),
 		       COALESCE(SUM(output_tokens), 0),
@@ -199,8 +235,8 @@ type ActiveSessionCount struct {
 // Activity is measured from the stored record timestamp, not from log file
 // mtimes, so this gauge cannot disagree with the token and cost metrics about
 // what has been ingested.
-func (s *Store) ActiveSessions(ctx context.Context, since time.Time) ([]ActiveSessionCount, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func (s *Snapshot) ActiveSessions(ctx context.Context, since time.Time) ([]ActiveSessionCount, error) {
+	rows, err := s.q.QueryContext(ctx, `
 		SELECT tool, project,
 		       COUNT(DISTINCT CASE WHEN ts >= ? THEN session_id END)
 		FROM turns
@@ -236,8 +272,8 @@ type ToolCallCount struct {
 //
 // Reads `tool_calls`, never `turns`: unlike usage, tool calls really are one
 // per invocation, and a single record can carry several parallel ones.
-func (s *Store) ToolCallCounts(ctx context.Context) ([]ToolCallCount, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func (s *Snapshot) ToolCallCounts(ctx context.Context) ([]ToolCallCount, error) {
+	rows, err := s.q.QueryContext(ctx, `
 		SELECT tool, agent_tool, COUNT(*)
 		FROM tool_calls
 		GROUP BY tool, agent_tool
@@ -282,7 +318,7 @@ type ParseHealth struct {
 // instant is simply being appended to right now, which is the normal state of
 // every live session and not something to alarm on. Only a file that stopped
 // changing while still ending mid-record has a line that will never complete.
-func (s *Store) ParseHealth(ctx context.Context, truncatedBefore time.Time) ([]ParseHealth, error) {
+func (s *Snapshot) ParseHealth(ctx context.Context, truncatedBefore time.Time) ([]ParseHealth, error) {
 	byTool := map[string]*ParseHealth{}
 	get := func(tool string) *ParseHealth {
 		if h, ok := byTool[tool]; ok {
@@ -293,7 +329,7 @@ func (s *Store) ParseHealth(ctx context.Context, truncatedBefore time.Time) ([]P
 		return h
 	}
 
-	passRows, err := s.db.QueryContext(ctx, `SELECT tool, last_ok FROM parse_state`)
+	passRows, err := s.q.QueryContext(ctx, `SELECT tool, last_ok FROM parse_state`)
 	if err != nil {
 		return nil, fmt.Errorf("query parse_state: %w", err)
 	}
@@ -316,7 +352,7 @@ func (s *Store) ParseHealth(ctx context.Context, truncatedBefore time.Time) ([]P
 	// different moments (per pass vs per file) and a tool can legitimately
 	// appear in one and not the other — a first pass that found no files still
 	// succeeded, and a file parsed by an older build predates its pass row.
-	skipRows, err := s.db.QueryContext(ctx, `
+	skipRows, err := s.q.QueryContext(ctx, `
 		SELECT tool,
 		       COALESCE(SUM(skipped_malformed), 0),
 		       COALESCE(SUM(skipped_unknown_schema), 0),
@@ -400,4 +436,18 @@ func scanHistogramRow(rows *sql.Rows, bounds []float64, h *HistogramData, labels
 		h.Buckets[b] = uint64(counts[i])
 	}
 	return nil
+}
+
+// ParseHealth returns per-tool parse liveness and skipped-line counts.
+//
+// Convenience wrapper; a caller reading several aggregates must use View so
+// they share a snapshot.
+func (s *Store) ParseHealth(ctx context.Context, truncatedBefore time.Time) ([]ParseHealth, error) {
+	var out []ParseHealth
+	err := s.View(ctx, func(snap *Snapshot) error {
+		var err error
+		out, err = snap.ParseHealth(ctx, truncatedBefore)
+		return err
+	})
+	return out, err
 }
