@@ -1,7 +1,7 @@
 {
   "uid": "tokensight-overview",
   "title": "Tokensight \u00b7 Cost & Usage",
-  "description": "Local-first cost and token visibility for AI coding tools. Top rows read all-time totals straight off the counters, which are recomputed from SQLite on every scrape; the trend row uses PromQL over scraped history and only fills in once Prometheus has some.",
+  "description": "Local-first cost and token visibility for AI coding tools. Dollar figures are ESTIMATED VALUE AT PAY-AS-YOU-GO API RATES, not an amount owed \u2014 a Pro or Max subscription is a flat fee and is not billed per token. Top rows read all-time totals straight off the counters, which are recomputed from SQLite on every scrape; the trend row uses PromQL over scraped history and only fills in once Prometheus has some.",
   "tags": [
     "tokensight"
   ],
@@ -124,8 +124,8 @@
     {
       "type": "stat",
       "id": 1,
-      "title": "Estimated spend",
-      "description": "All-time total at STANDARD published rates. Fast mode and inference_geo:\"us\" cost more and appear nowhere in the logs \u2014 hence \"estimated\". Should match `tokensight report`.",
+      "title": "Estimated usage value at API rates",
+      "description": "NOT A BILL. This is what this usage WOULD have cost at standard pay-as-you-go API rates. Claude Code via a Pro or Max subscription is a flat fee with usage limits \u2014 you are not charged per token, so read this as the value the subscription covered. Fast mode and inference_geo:\"us\" cost more and appear nowhere in the logs \u2014 hence \"estimated\". Should match `tokensight report`.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"
@@ -485,8 +485,8 @@
     {
       "type": "bargauge",
       "id": 6,
-      "title": "Spend by model",
-      "description": "All-time cost per model. Models with no pricing entry are absent entirely rather than shown as $0 \u2014 a zero would be a claim they were free.",
+      "title": "Estimated value by model",
+      "description": "Value at API rates per model, not an amount owed. Models with no pricing entry are absent entirely rather than shown as $0 \u2014 a zero would be a claim they were free.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"
@@ -559,8 +559,8 @@
     {
       "type": "bargauge",
       "id": 7,
-      "title": "Spend by project",
-      "description": "All-time cost per project. `project` is a basename or stable slug, never a full filesystem path.",
+      "title": "Estimated value by project",
+      "description": "Value at API rates per project, not an amount owed. `project` is a basename or stable slug, never a full filesystem path.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"
@@ -795,7 +795,7 @@
       "type": "bargauge",
       "id": 10,
       "title": "Cost per session",
-      "description": "This is why there is no session_id label \u2014 a per-session ID would be unbounded cardinality, so the distribution answers the question instead. Quantiles are bucket-bounded: a p99 of $100 means \"in the top bucket\", not exactly $100.",
+      "description": "Estimated value at API rates per session, not an amount owed. This is why there is no session_id label \u2014 a per-session ID would be unbounded cardinality, so the distribution answers the question instead. Quantiles are bucket-bounded: a p99 of $100 means \"in the top bucket\", not exactly $100.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"
@@ -1137,8 +1137,8 @@
     {
       "type": "timeseries",
       "id": 13,
-      "title": "Spend rate by model (USD/hour)",
-      "description": "From the tokensight:estimated_cost_usd:burn_rate_1h recording rule. Blank for the first few minutes after `docker compose up`: the counters hold all-time totals from SQLite, but a rate needs two scrapes, and Prometheus has only what it scraped itself.",
+      "title": "Estimated value rate by model (USD/hour)",
+      "description": "From the tokensight:estimated_cost_usd:burn_rate_1h recording rule \u2014 value at API rates per hour, not an amount owed. Blank for the first few minutes after `docker compose up`: the counters hold all-time totals from SQLite, but a rate needs two scrapes, and Prometheus has only what it scraped itself.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"
@@ -1519,8 +1519,8 @@
     {
       "type": "timeseries",
       "id": 17,
-      "title": "Cumulative spend (as scraped)",
-      "description": "The raw all-time counter over time. It should only ever climb \u2014 a visible JUMP means a re-scan double-counted, and a DROP means the database was reset or replaced. Both are worth investigating; neither is visible on any other panel.",
+      "title": "Cumulative estimated value (as scraped)",
+      "description": "The raw all-time counter over time, in value at API rates. It should only ever climb \u2014 a visible JUMP means a re-scan double-counted, and a DROP means the database was reset or replaced. Both are worth investigating; neither is visible on any other panel.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"

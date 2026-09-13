@@ -18,11 +18,14 @@ func newReportCmd() *cobra.Command {
 		Long: "Summarizes stored sessions, token usage and estimated cost per tool and\n" +
 			"project. Token counts come from request-level rows, so the totals here\n" +
 			"are what an API bill would count, not the number of log records.\n\n" +
-			"Cost is an estimate: it is recomputed from the static rate table in\n" +
-			"internal/pricing on every run, at standard published rates. Modifiers\n" +
-			"that the logs do not record (fast mode, US-only inference) are not\n" +
-			"applied, and a model with no rate is reported separately rather than\n" +
-			"being counted as free.",
+			"The dollar figure is NOT A BILL: it is what the usage would have cost\n" +
+			"at standard pay-as-you-go API rates. A Claude Pro or Max subscription\n" +
+			"is a flat fee with usage limits, not per-token billing, and nothing in\n" +
+			"the logs records which applies to you.\n\n" +
+			"It is recomputed from the static rate table in internal/pricing on\n" +
+			"every run. Modifiers that the logs do not record (fast mode, US-only\n" +
+			"inference) are not applied, and a model with no rate is reported\n" +
+			"separately rather than being counted as free.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			_, st, err := openStore()
@@ -74,7 +77,7 @@ func printReport(cmd *cobra.Command, sum store.Summary) {
 	})
 
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "TOOL\tPROJECT\tSESSIONS\tREQUESTS\tTOOL CALLS\tINPUT\tOUTPUT\tCACHE R\tCACHE W\tTOTAL\tEST. COST")
+	fmt.Fprintln(tw, "TOOL\tPROJECT\tSESSIONS\tREQUESTS\tTOOL CALLS\tINPUT\tOUTPUT\tCACHE R\tCACHE W\tTOTAL\tEST. VALUE")
 
 	var tot store.ProjectSummary
 	for _, r := range rows {
@@ -116,7 +119,8 @@ func printUnpriced(cmd *cobra.Command, sum store.Summary) {
 	out := cmd.OutOrStdout()
 
 	if len(sum.Unpriced) == 0 {
-		fmt.Fprintf(out, "\nEstimated cost %s at standard published rates. "+
+		fmt.Fprintf(out, "\nEstimated value %s at standard API rates — not a bill. "+
+			"A Pro or Max subscription is a flat fee, not per-token billing.\n"+
 			"Fast mode and US-only inference bill higher and are not visible in the logs.\n",
 			usd(sum.TotalCostUSD(), 0))
 		return
@@ -137,7 +141,7 @@ func printUnpriced(cmd *cobra.Command, sum store.Summary) {
 		total += m.Requests
 	}
 
-	fmt.Fprintf(out, "\nEstimated cost %s UNDERCOUNTS: %s request(s) use a model with no "+
+	fmt.Fprintf(out, "\nEstimated value %s UNDERCOUNTS: %s request(s) use a model with no "+
 		"rate in internal/pricing.\n", usd(sum.TotalCostUSD(), 0), comma(total))
 	for _, m := range missing {
 		name := m.Model

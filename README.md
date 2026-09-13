@@ -238,6 +238,8 @@ The dashboard mixes two different time semantics, which the row headings spell o
 - **Totals, Breakdown and Distributions** read the counters directly. Because every counter is recomputed from SQLite on each scrape, these are **all-time** figures covering your entire log history, and they populate on the very first scrape. They ignore the time picker, and they should agree with `tokensight report`.
 - **Trend** uses `rate()` and `increase()` over what Prometheus has actually scraped. These follow the time picker, and they are **empty on a fresh stack** until a few scrape intervals have gone by. That is not a bug — Prometheus only holds samples it collected itself, and it cannot retroactively ingest the months of history already in SQLite.
 
+The headline **Estimated usage value at API rates** panel is not a bill — see [A note on cost accuracy](#a-note-on-cost-accuracy) before reading anything into the number, especially on a Pro or Max subscription.
+
 **Exporter health** is the row that keeps the rest honest. A parser broken by an upstream log-format change produces a flat, plausible-looking dashboard that is indistinguishable from a quiet week. If `Unpriced requests` is above zero your spend is undercounted; if `Last successful parse` is climbing, nothing is being ingested at all.
 
 ### Exported metrics
@@ -263,7 +265,17 @@ The last three exist so a parser broken by an upstream log-format change doesn't
 
 ## A note on cost accuracy
 
-Every cost figure is an **estimate at standard published rates**, computed from a static pricing table. Two things that change your real bill do not appear anywhere in the logs and are therefore not reflected:
+### These numbers are not a bill
+
+Every dollar figure TokenSight reports is **estimated value at standard pay-as-you-go API rates** — what your usage *would* have cost if you had bought it through the Claude API.
+
+**If you use Claude Code through a Claude Pro or Max subscription, you are not charged per token.** You pay a flat subscription fee and your usage is governed by usage limits. TokenSight cannot see how you are billed — nothing in the logs records it — so it prices every token at published API rates regardless. Read the number as the value your subscription covered, not as an amount owed.
+
+The figure is often surprisingly large, and that is expected rather than alarming: agentic coding is dominated by **cache reads**, where the agent re-reads context it already built. Those are the cheapest tokens per unit ($0.50/MTok on Opus 5) but easily 95%+ of the volume, so they add up while costing little each.
+
+### What the estimate does not capture
+
+Two things that change a real API bill do not appear anywhere in the logs and are therefore not reflected:
 
 - **Fast mode**, which is billed at a higher rate than standard.
 - **`inference_geo: "us"`**, which applies a multiplier to every token category.
