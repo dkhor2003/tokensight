@@ -89,6 +89,21 @@ docker compose down          # stop and remove containers
   parser, commits per file. Shared by `scan` and (later) `watch` so discovery
   rules live in one place. One transaction per file: a SIGINT mid-run leaves
   already-scanned files durably stored.
+- `internal/notify/` — polls Alertmanager and raises desktop notifications
+  (`tokensight notify`). Platform dispatch is a `runtime.GOOS` switch with NO
+  build tags, so every platform's argv is testable from any machine — a
+  Windows toast compiled only on Windows is one nobody reviews. The single
+  exception is `hidewindow_*.go`, because `syscall.SysProcAttr` genuinely
+  differs per OS. Alert text is always data: argv elements for `notify-send`
+  and `gdbus`, environment values for PowerShell, whose API is a scripting
+  language. Never build a command string from an annotation.
+
+  Supported: Windows, Linux (needs a client and a running daemon), and WSL
+  (needs interop). macOS is NOT supported and the README says so — `osascript`
+  exits 0 when notifications are disabled for Script Editor, so the startup
+  probe cannot tell a working notifier from a silent one, which defeats the
+  only guarantee this package makes. Do not "fix" this by shipping the
+  osascript path as supported without a way to verify delivery.
 - `cmd/tokensight/` — CLI entrypoint and subcommands (Cobra). Keep command
   files thin; business logic belongs in `internal/`.
 - `docker/` — `docker-compose.yml`, `prometheus.yml`, and
@@ -102,7 +117,11 @@ docker compose down          # stop and remove containers
   aggregates read `request_usage`; `tool_calls_total` reads `tool_calls`.
   Don't collapse them. No migration framework yet — schema changes are
   additive `ALTER TABLE` statements appended to that file with a version
-  comment.
+  comment. v3 added `idx_usage_ts`, which the budget query needs and which it
+  names with `INDEXED BY` — SQLite will not choose it on its own, because
+  `idx_usage_model` already delivers `GROUP BY` order and saves it a sort.
+  Measured at 200k requests: 88.9ms for the planner's choice against 2.56ms for
+  the range scan, and only the second stays flat as history grows.
 
 ## Metrics
 
@@ -166,17 +185,34 @@ honest:
   an error string, which would be unbounded cardinality.
 - `tokensight_unpriced_turns_total` increments when a model ID is missing from
   `internal/pricing/`. Nonzero means `estimated_cost_usd_total` is undercounting;
-  surface it on the dashboard rather than failing the scrape.
+  surface it on the dashboard rather than failing the scrape. It also means
+  `budget_utilization_ratio` is undercounting, which is why the budget alerts
+  ship alongside a rule on this counter.
 
 Budget guardrail:
 
 | Metric | Type | Labels |
 | --- | --- | --- |
 | `tokensight_budget_utilization_ratio` | gauge | `period` (`daily`/`weekly`) |
+| `tokensight_budget_usd` | gauge | `period` (`daily`/`weekly`) |
 
 Current-period spend over the configured budget, so the Grafana gauge and the
 Alertmanager rule read the same number instead of each recomputing a rate
 threshold. Alert on this, not on `rate(tokensight_estimated_cost_usd_total)`.
+`tokensight_budget_usd` is a constant echo of the configured limit, so a panel
+can render "$12.40 of $20" and an alert can name the limit it tripped without
+either of them hardcoding it.
+
+Periods are CALENDAR periods in the host's local timezone — midnight to
+midnight, and Monday 00:00 for the week — not rolling windows. The boundary
+lives in `internal/budget` and is used by `report`, the collector and (through
+the gauge) the alert rules, because a CLI and a page that disagree about when
+"today" started is the failure this metric exists to prevent.
+
+Both series are ABSENT when no budget is configured, never zero. A ratio over a
+zero budget is +Inf or NaN, which an alert rule reads as a permanent breach and
+Prometheus may drop outright; and a zero would read on the dashboard as "you
+have a budget and you are well under it".
 
 Usage breakdown:
 
@@ -196,6 +232,27 @@ Do not export these — they are PromQL, not metrics:
 
 Put anything reused across panels in a Prometheus recording rule instead of a
 new collector.
+
+## Alerting
+
+Alert rules live in `docker/alerts.yml` and are tested with `promtool test
+rules` against `docker/alerts_test.yml` — the Go suite cannot reach PromQL, and
+an expression that never matches produces a stack that looks healthy for the
+same reason a correct one does. Any new rule needs a case there.
+
+Alertmanager's default receiver sends NOTHING, and that is deliberate: a
+checked-in live webhook would mail a user's project names and dollar figures to
+a third party on first `docker compose up`.
+
+`tokensight notify` is the local consumer. Two rules it must keep:
+
+- It POLLS Alertmanager, never receives webhooks. Containers reach the host at
+  the Docker bridge address, so a webhook listener could not be loopback-only,
+  and it would be rendering arbitrary POST bodies as desktop popups.
+- It PROVES the notification mechanism at startup by sending a real one, and
+  falls back loudly. `notify-send` exits 0 while displaying nothing when no
+  D-Bus notification daemon is running, which is the default state on WSL —
+  detection alone would ship the exact silence this feature exists to break.
 
 ## Code style
 
@@ -269,6 +326,16 @@ new collector.
   4.8 at $10/$50 rather than $5/$25) and `inference_geo: "us"` (1.1x on every
   token category) both change the real bill and appear nowhere in the JSONL
   usage object. That is what `estimated_` in the metric name carries.
+- WSL does not pass the Linux environment to a Windows executable. Only
+  variables named in `WSLENV` cross, and the flag picks the DIRECTION: `/w`
+  shares when invoking Win32 from WSL, `/u` is the opposite. `internal/notify`
+  hands the toast its text through the environment (the PowerShell API is a
+  scripting language, so interpolating alert text into it would be an
+  injection surface), which means the WSLENV plumbing is load-bearing. Get the
+  flag wrong and every value arrives empty, `CreateToastNotifier` fails with
+  "The parameter is incorrect. applicationId", and it reads like a bad AUMID
+  rather than an empty one. Verified by hand against `powershell.exe`; pinned
+  by TestWSLEnvPlumbing.
 - `modernc.org/sqlite` is pure-Go (no cgo) — keep it that way so
   `CGO_ENABLED=0` cross-compilation keeps working. Don't swap in
   `mattn/go-sqlite3` without discussing it first.

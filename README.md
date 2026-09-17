@@ -48,7 +48,8 @@ TokenSight is under active development. The table below reflects what works toda
 | Cost estimation from a static pricing table | ✅ Available |
 | `watch` — incremental scanning + `/metrics` endpoint | ✅ Available |
 | Pre-provisioned Grafana dashboard (Docker Compose) | ✅ Available |
-| Budget guardrails and Alertmanager rules | 🚧 Planned |
+| Budget guardrails and Alertmanager rules | ✅ Available |
+| `notify` — cross-platform desktop notifications | ✅ Available |
 | Codex log parsing | 🚧 Planned |
 
 ---
@@ -60,7 +61,7 @@ TokenSight is under active development. The table below reflects what works toda
 | Requirement | Version | Notes |
 | --- | --- | --- |
 | **Go** | **1.25 or newer** | Only needed to build from source. The floor is set by `modernc.org/sqlite`, which requires Go 1.25 as of v1.58.0. |
-| **Operating system** | Linux, macOS, or Windows | Log directories are resolved from your home directory, so no paths are hardcoded. |
+| **Operating system** | Linux, macOS, or Windows | Log directories are resolved from your home directory, so no paths are hardcoded. Desktop notifications are the one exception — [not supported on macOS](#desktop-notifications). |
 | **At least one supported AI coding tool** | — | Currently Claude Code. TokenSight reads logs that already exist on your machine; it does not need API keys or network access. |
 | **Docker + Docker Compose** | _(optional)_ | Only required for the Grafana dashboard. Everything else — `scan`, `report`, `watch` — runs without it. |
 
@@ -82,10 +83,22 @@ cd tokensight
 go build -o bin/tokensight ./cmd/tokensight
 ```
 
-The binary is then at `./bin/tokensight`. Move it somewhere on your `PATH` to run it as `tokensight`:
+The binary is then at `./bin/tokensight`, which is **not** on your `PATH` — every `tokensight ...` command below assumes you have installed it. Copy it somewhere on your `PATH`:
 
 ```bash
-sudo mv bin/tokensight /usr/local/bin/
+# No sudo needed, and already on PATH on most distros:
+mkdir -p ~/.local/bin && install -m 0755 bin/tokensight ~/.local/bin/
+
+# Or system-wide:
+sudo install -m 0755 bin/tokensight /usr/local/bin/
+```
+
+`install` copies rather than moves, so `./bin/tokensight` stays put for a quick rebuild-and-test loop. Re-run the copy after each `go build` to update the installed copy — otherwise `tokensight` keeps running the older binary, which is a confusing way to discover that a fix "did not work".
+
+If `tokensight: command not found` persists, `~/.local/bin` is not on your `PATH`. Add it:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
 ```
 
 Once this repository is public, `go install` will also work:
@@ -115,6 +128,8 @@ TokenSight works with zero configuration. Every path below has a sensible defaul
 | `TOKENSIGHT_CLAUDE_CODE_LOG_DIR` | `~/.claude/projects` | Where Claude Code session logs are read from. |
 | `TOKENSIGHT_CODEX_LOG_DIR` | `~/.codex/sessions` | Where Codex session logs are read from _(parser not yet implemented)_. |
 | `TOKENSIGHT_DB` | `~/.local/share/tokensight/tokensight.db` | Where the SQLite database is stored. |
+| `TOKENSIGHT_DAILY_BUDGET_USD` | _(unset)_ | Daily spending budget in USD. See [Budgets and alerts](#5-budgets-and-alerts). |
+| `TOKENSIGHT_WEEKLY_BUDGET_USD` | _(unset)_ | Weekly spending budget in USD. |
 
 There is no `.env` file. Set these in your shell, or inline for a single command:
 
@@ -130,6 +145,8 @@ The `--db` flag overrides both the default and `TOKENSIGHT_DB`:
 ```bash
 tokensight scan --db ./local.db
 ```
+
+A malformed budget **is** an error, unlike a missing path: falling back to "no budget" would leave you believing a guardrail was armed when it was not, and an unset budget exports no metric at all — so the mistake would be invisible on the dashboard that exists to catch it.
 
 **A missing log directory is not an error.** If you don't have a given tool installed, TokenSight reports that the directory was not found and exits successfully — so "no data" is never silently mistaken for "no spend".
 
@@ -223,6 +240,7 @@ Then open **<http://localhost:3000>**. It lands directly on the dashboard, with 
 | --- | --- | --- |
 | Grafana | <http://localhost:3000> | Anonymous read access. Sign in as `admin` / `admin` to edit. |
 | Prometheus | <http://localhost:9090> | Useful for checking the scrape target is `UP`. |
+| Alertmanager | <http://localhost:9093> | Firing budget and health alerts. Notifies nobody until you configure a receiver. |
 
 Both ports bind to `127.0.0.1` only, so nothing is reachable from your network.
 
@@ -242,6 +260,144 @@ The headline **Estimated usage value at API rates** panel is not a bill — see 
 
 **Exporter health** is the row that keeps the rest honest. A parser broken by an upstream log-format change produces a flat, plausible-looking dashboard that is indistinguishable from a quiet week. If `Unpriced requests` is above zero your spend is undercounted; if `Last successful parse` is climbing, nothing is being ingested at all.
 
+### 5. Budgets and alerts
+
+Set a budget and TokenSight tracks spend against it, on the dashboard and as an alert. Nothing is tracked until you set one.
+
+```bash
+# Flags, for a single run
+tokensight watch --daily-budget 20 --weekly-budget 100
+
+# Or environment variables, for every command
+export TOKENSIGHT_DAILY_BUDGET_USD=20
+export TOKENSIGHT_WEEKLY_BUDGET_USD=100
+```
+
+`tokensight report` prints the same number the dashboard gauge shows, so you can sanity-check the guardrail before letting it page you:
+
+```
+Budget — calendar periods in local time, recomputed at this moment:
+  daily   since 2026-09-17 00:00 CDT  $5.01 of $20.00   25%
+  weekly  since 2026-09-14 00:00 CDT  $5.01 of $100.00  5%
+```
+
+**Periods are calendar periods in your local timezone**, not rolling windows: the daily budget runs midnight to midnight and the weekly one from Monday 00:00. A rolling 24-hour window would keep an alert lit for a full day after one expensive afternoon; a calendar period resets, so a breach resolves on its own.
+
+#### What fires
+
+Rules live in [`docker/alerts.yml`](docker/alerts.yml) and are evaluated by Prometheus.
+
+| Alert | Fires when | Severity |
+| --- | --- | --- |
+| `TokensightDailyBudgetWarning` | Daily spend reaches 80% of budget | warning |
+| `TokensightDailyBudgetExceeded` | Daily spend reaches 100% | critical |
+| `TokensightWeeklyBudgetExceeded` | Weekly spend reaches 100% | critical |
+| `TokensightExporterDown` | Prometheus cannot scrape `tokensight watch` | warning |
+| `TokensightParseStale` | No successful parse for 30 minutes | warning |
+| `TokensightUnpricedRequests` | Any request uses a model with no price | info |
+
+The last three are not padding. A parser broken by an upstream log-format change reports no spend, which produces a budget ratio of `0.0` and a permanently green dashboard — the same picture as a quiet week. Those three rules are what tell the two apart.
+
+Every budget rule reads `tokensight_budget_utilization_ratio` rather than recomputing a threshold from `rate(tokensight_estimated_cost_usd_total)`, so the gauge, the CLI and the alert cannot drift apart into an argument about which one is right.
+
+#### Getting notified
+
+**By default, nothing is sent anywhere.** Alerts are visible at <http://localhost:9093> and on the dashboard's "Firing alerts" panel, and that is all — a local-first cost tool should not mail your project names and dollar figures to a third party because an example was live in a checked-in config.
+
+To actually be notified, uncomment one of the receivers in [`docker/alertmanager.yml`](docker/alertmanager.yml), point `route.receiver` at it, and restart:
+
+```bash
+docker compose -f docker/docker-compose.yml restart alertmanager
+```
+
+#### Desktop notifications
+
+`tokensight notify` polls Alertmanager and pops a native notification when an alert starts or stops firing. It needs the Docker stack running, since Alertmanager is what decides an alert is firing.
+
+```bash
+tokensight notify                      # terminal 3 — leave running
+tokensight notify --once               # check the setup and exit
+```
+
+It polls rather than receiving webhooks. A webhook would need a listening socket reachable from the containers, and since containers reach the host at the Docker bridge address rather than `127.0.0.1`, that socket could not be loopback-only — an open port that renders arbitrary POST bodies as desktop popups is a bad trade on a laptop that joins public wifi. Polling is outbound-only and inherits Alertmanager's grouping and inhibit rules for free.
+
+| Platform | Mechanism | Status |
+| --- | --- | --- |
+| **WSL → Windows** | `powershell.exe` toast, else `notify-send`/`gdbus` | ✅ Verified. Needs working interop — see below. |
+| **Windows** | PowerShell toast | ✅ Supported. Ships with the OS; nothing to install. |
+| **Linux** | `notify-send`, else `gdbus` | ✅ Supported. Needs a notification daemon and a desktop session. |
+| **macOS** | — | ❌ **Not supported.** See below. |
+| Anything else | `--notify-command` | Whatever you name. |
+
+**macOS is not supported.** The code contains an `osascript` path, but it is unverified on real hardware and — more importantly — it cannot be made trustworthy: `osascript` exits successfully even when notifications are turned off for Script Editor in System Settings, so the startup probe would report a working notifier while nothing ever appears on screen. That is precisely the silent failure this feature exists to prevent, so macOS is documented as unsupported rather than shipped as a maybe. Use `--notify-command` with `terminal-notifier`, or `--terminal`, on a Mac.
+
+**Linux needs two things**, and they are separate packages on Debian and Ubuntu: a client and a daemon.
+
+```bash
+sudo apt install libnotify-bin dunst     # Debian/Ubuntu
+sudo dnf install libnotify dunst         # Fedora
+```
+
+A GNOME or KDE desktop session already runs a daemon, so `libnotify-bin` alone is usually enough there. If `notify-send` is missing but a daemon is running, `gdbus` is used instead — it arrives with glib, which any graphical session already depends on. A headless or SSH session has no desktop to draw on and will fall back to the terminal, which is the correct outcome rather than a bug.
+
+**Windows needs nothing installed.** The toast borrows the AppID that Windows PowerShell registers for itself. On an image that does not register it (some Server SKUs), tokensight registers a single user-scoped key instead — no admin, no installer:
+
+```powershell
+# To remove it:
+Remove-Item -Path 'HKCU:\SOFTWARE\Classes\AppUserModelId\TokenSight' -Recurse
+```
+
+**The mechanism is proved, not assumed.** At startup it sends a real test notification. If that fails it says which mechanism failed and why, then falls back to printing alerts in the terminal — because a notifier that exits 0 and displays nothing is the same silence this whole feature exists to break. On a WSL box with no notification daemon and broken interop, that looks like:
+
+```
+desktop notifications: powershell-toast unavailable: fork/exec .../powershell.exe: exec format error
+desktop notifications: notify-send unavailable: exit status 1: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: ...
+desktop notifications: none available, falling back to this terminal.
+[ALERT] Daily budget exceeded (1169%) — Estimated spend since local midnight has passed the daily budget.
+```
+
+Use `--probe=false` to skip the startup notification, or `--terminal` to skip desktop delivery entirely.
+
+**WSL note.** Windows toasts from WSL need interop working. If the probe reports `exec format error`, the `WSLInterop` binfmt registration is missing — `systemd=true` drops it on some builds even when `/etc/wsl.conf` enables interop:
+
+```bash
+sudo sh -c 'echo ":WSLInterop:M::MZ::/init:PF" > /usr/lib/binfmt.d/WSLInterop.conf'
+sudo systemctl restart systemd-binfmt
+```
+
+**Custom mechanism.** Repeat `--notify-command` once per argument. Placeholders are substituted *within* an argument and the result is never re-split, so alert text containing spaces, quotes or shell metacharacters stays a single argument and can never become a command:
+
+```bash
+tokensight notify \
+  --notify-command dunstify \
+  --notify-command -u --notify-command '{{.Urgency}}' \
+  --notify-command '{{.Title}}' --notify-command '{{.Body}}'
+```
+
+Available placeholders: `{{.Title}}`, `{{.Body}}`, `{{.Severity}}`, `{{.Urgency}}`.
+
+**Critical alerts persist.** A budget breach (`severity: critical`) asks for a toast that stays on screen until you dismiss it — `scenario="reminder"` on Windows, urgency `critical` on Linux, which most libnotify daemons render with no timeout. Warnings and info stay transient, so the sticky ones keep meaning something. Prove the exact path a breach takes without waiting for one:
+
+```bash
+tokensight notify --once --test-severity critical
+```
+
+**What a native toast will and will not interrupt.** These are real OS notifications, so they appear over Chrome, VS Code or anything else that has focus. Two limits are the operating system's, not this tool's:
+
+- **Windows** suppresses toasts under Focus Assist / Do Not Disturb, and the default automatic rule turns it on **when playing a game in full screen**. If you want budget alerts during games, turn that rule off in Settings → System → Notifications → Turn on do not disturb automatically.
+Exclusive-fullscreen applications can suppress notifications entirely on every platform. If an alert must never be missed in that situation, pair the desktop notifier with a second receiver in `docker/alertmanager.yml` that reaches a different device.
+
+**One notification per transition**, not per poll — a notifier that re-announced the same breach every 15 seconds is one you would mute within a day. Restarting re-announces whatever is firing at that moment, exactly once, because the state is in memory rather than in the database. Silencing an alert in Alertmanager stops notifications without claiming it resolved.
+
+#### Testing the rules
+
+The alert expressions are PromQL, so the Go test suite cannot reach them. They have their own unit tests:
+
+```bash
+docker run --rm -v "$PWD/docker:/etc/prometheus:ro" --entrypoint promtool \
+  prom/prometheus:v2.55.1 test rules /etc/prometheus/alerts_test.yml
+```
+
 ### Exported metrics
 
 All metrics are prefixed `tokensight_` and computed from SQLite on every scrape, so counters stay monotonic across restarts.
@@ -258,8 +414,12 @@ All metrics are prefixed `tokensight_` and computed from SQLite on every scrape,
 | `tokensight_last_successful_parse_timestamp_seconds` | gauge | `tool` |
 | `tokensight_log_lines_skipped_total` | counter | `tool`, `reason` |
 | `tokensight_unpriced_turns_total` | counter | `tool`, `model` |
+| `tokensight_budget_utilization_ratio` | gauge | `period` |
+| `tokensight_budget_usd` | gauge | `period` |
 
-The last three exist so a parser broken by an upstream log-format change doesn't look identical to "no spend".
+`tokensight_last_successful_parse_timestamp_seconds`, `tokensight_log_lines_skipped_total` and `tokensight_unpriced_turns_total` exist so a parser broken by an upstream log-format change doesn't look identical to "no spend".
+
+The two budget series carry only `period` (`daily` or `weekly`) — the budget is machine-wide, not per project — and are **absent entirely** when no budget is configured, rather than reporting zero.
 
 ---
 
