@@ -15,6 +15,28 @@ var version = "dev"
 // dbPathFlag, when set, overrides both the default and the env var.
 var dbPathFlag string
 
+// Budget flags, shared by `report` and `watch` via addBudgetFlags.
+//
+// Deliberately NOT on `scan`: cost is never stored, so a budget could not
+// change anything a scan does. Accepting the flag there would imply it did.
+var (
+	dailyBudgetFlag  float64
+	weeklyBudgetFlag float64
+)
+
+// addBudgetFlags registers the budget flags on a command.
+//
+// The same two flags on both commands rather than one persistent pair, because
+// `report` and `watch` have to be able to report the same number: the line
+// `report` prints is how a user checks the guardrail before letting
+// Alertmanager page them on it.
+func addBudgetFlags(cmd *cobra.Command) {
+	cmd.Flags().Float64Var(&dailyBudgetFlag, "daily-budget", 0,
+		"daily spending budget in USD (default $TOKENSIGHT_DAILY_BUDGET_USD; 0 disables)")
+	cmd.Flags().Float64Var(&weeklyBudgetFlag, "weekly-budget", 0,
+		"weekly spending budget in USD (default $TOKENSIGHT_WEEKLY_BUDGET_USD; 0 disables)")
+}
+
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "tokensight",
@@ -27,7 +49,7 @@ func newRootCmd() *cobra.Command {
 	root.PersistentFlags().StringVar(&dbPathFlag, "db", "",
 		"path to the SQLite database (default $TOKENSIGHT_DB or ~/.local/share/tokensight/tokensight.db)")
 
-	root.AddCommand(newScanCmd(), newReportCmd(), newWatchCmd())
+	root.AddCommand(newScanCmd(), newReportCmd(), newWatchCmd(), newNotifyCmd())
 	return root
 }
 
@@ -44,14 +66,38 @@ func closeStore(cmd *cobra.Command, st *store.Store) {
 	}
 }
 
-// openStore resolves config and opens the database, applying the --db flag.
-func openStore() (*config.Config, *store.Store, error) {
+// openStore resolves config and opens the database, applying command flags.
+//
+// Flags win over the environment, and a flag left unset does not overwrite an
+// env-configured budget with zero — Changed is checked rather than the value,
+// so `--daily-budget 0` is an explicit "no budget today" while omitting it
+// leaves TOKENSIGHT_DAILY_BUDGET_USD in force. Changed reports false for a flag
+// the command never registered, which is what makes this safe to call from
+// `scan`, where the budget flags do not exist.
+func openStore(cmd *cobra.Command) (*config.Config, *store.Store, error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return nil, nil, err
 	}
 	if dbPathFlag != "" {
 		cfg.DBPath = dbPathFlag
+	}
+	if f := cmd.Flags(); f != nil {
+		if f.Changed("daily-budget") {
+			cfg.Budget.DailyUSD = dailyBudgetFlag
+		}
+		if f.Changed("weekly-budget") {
+			cfg.Budget.WeeklyUSD = weeklyBudgetFlag
+		}
+	}
+	// Named individually so the message points at the flag to fix. The env
+	// vars are validated in config.Load, which has the same reason to refuse:
+	// a budget that will not work must not look like a budget that is off.
+	if cfg.Budget.DailyUSD < 0 {
+		return nil, nil, fmt.Errorf("--daily-budget must not be negative")
+	}
+	if cfg.Budget.WeeklyUSD < 0 {
+		return nil, nil, fmt.Errorf("--weekly-budget must not be negative")
 	}
 
 	st, err := store.Open(cfg.DBPath)

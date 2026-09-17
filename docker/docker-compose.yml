@@ -2,7 +2,8 @@
 #
 #   tokensight watch            # on the HOST, first — serves :9477/metrics
 #   docker compose -f docker/docker-compose.yml up -d
-#   open http://localhost:3000
+#   open http://localhost:3000    # dashboard
+#   open http://localhost:9093    # firing budget alerts
 #
 # Both services publish on 127.0.0.1 only. This tool's whole claim is that
 # nothing leaves your machine, and a bare "3000:3000" would bind 0.0.0.0 and
@@ -20,11 +21,15 @@ services:
     image: prom/prometheus:v2.55.1
     container_name: tokensight-prometheus
     restart: unless-stopped
+    depends_on:
+      alertmanager:
+        condition: service_healthy
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./rules.yml:/etc/prometheus/rules.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus-data:/prometheus
     command:
       - --config.file=/etc/prometheus/prometheus.yml
@@ -42,6 +47,31 @@ services:
       - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  alertmanager:
+    # Pinned for the same reason as the others: "docker compose up gives you a
+    # working budget alert" is a claim with a shelf life otherwise.
+    image: prom/alertmanager:v0.27.0
+    container_name: tokensight-alertmanager
+    restart: unless-stopped
+    ports:
+      # Loopback only. The alert list names your projects and your spend.
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      # Needed for the "Silence" links in the UI to point somewhere that
+      # resolves from the host browser rather than at the container hostname.
+      - --web.external-url=http://localhost:9093
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9093/-/healthy"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -85,4 +115,5 @@ services:
 
 volumes:
   prometheus-data:
+  alertmanager-data:
   grafana-data:

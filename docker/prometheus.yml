@@ -20,6 +20,20 @@ global:
 
 rule_files:
   - /etc/prometheus/rules.yml
+  - /etc/prometheus/alerts.yml
+
+# Alertmanager runs in this compose stack, so it is reachable by service name
+# rather than through host.docker.internal — unlike the exporter, it has no
+# reason to live on the host.
+#
+# A misrouted or missing Alertmanager does not stop rules from evaluating:
+# alerts still fire and are visible in Prometheus and on the dashboard, they
+# just go undelivered. Which is the correct failure direction for a tool whose
+# default receiver sends nothing anyway.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
 
 scrape_configs:
   - job_name: tokensight

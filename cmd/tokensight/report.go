@@ -5,14 +5,16 @@ import (
 	"sort"
 	"strconv"
 	"text/tabwriter"
+	"time"
 
+	"github.com/dkhor2003/tokensight/internal/budget"
 	"github.com/dkhor2003/tokensight/internal/store"
 
 	"github.com/spf13/cobra"
 )
 
 func newReportCmd() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "report",
 		Short: "Print a usage and cost summary from the stored data",
 		Long: "Summarizes stored sessions, token usage and estimated cost per tool and\n" +
@@ -25,23 +27,47 @@ func newReportCmd() *cobra.Command {
 			"It is recomputed from the static rate table in internal/pricing on\n" +
 			"every run. Modifiers that the logs do not record (fast mode, US-only\n" +
 			"inference) are not applied, and a model with no rate is reported\n" +
-			"separately rather than being counted as free.",
+			"separately rather than being counted as free.\n\n" +
+			"When a budget is configured, a period-to-date line is printed below the\n" +
+			"table. It reads the same number tokensight_budget_utilization_ratio\n" +
+			"exports, so this is how to check the guardrail before letting an alert\n" +
+			"page you on it. Unlike the table, that line depends on the current time\n" +
+			"and so changes between runs.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, st, err := openStore()
+			cfg, st, err := openStore(cmd)
 			if err != nil {
 				return err
 			}
 			defer closeStore(cmd, st)
 
-			sum, err := st.Summarize(cmd.Context())
-			if err != nil {
+			// One snapshot for both reads. The budget line is a subset of the
+			// same rows the table sums, so reading them from two transactions
+			// would let a concurrent `watch` commit land in between and print
+			// a period-to-date figure that exceeds its own project totals.
+			var (
+				sum     store.Summary
+				budgets []budget.Status
+			)
+			if err := st.View(cmd.Context(), func(snap *store.Snapshot) error {
+				var err error
+				if sum, err = snap.Summarize(cmd.Context()); err != nil {
+					return err
+				}
+				budgets, err = snap.BudgetStatus(cmd.Context(), cfg.Budget, time.Now())
+				return err
+			}); err != nil {
 				return err
 			}
+
 			printReport(cmd, sum)
+			printBudget(cmd, budgets)
 			return nil
 		},
 	}
+
+	addBudgetFlags(cmd)
+	return cmd
 }
 
 func printReport(cmd *cobra.Command, sum store.Summary) {
@@ -151,6 +177,48 @@ func printUnpriced(cmd *cobra.Command, sum store.Summary) {
 		fmt.Fprintf(out, "  %s  %s  %s request(s)\n", m.Tool, name, comma(m.Requests))
 	}
 	fmt.Fprintln(out, "Add these to internal/pricing to price them; their tokens are counted above either way.")
+}
+
+// printBudget prints period-to-date spend against each configured budget.
+//
+// Prints nothing at all when no budget is set, rather than a zero row: this
+// section is a guardrail report, and a table of zeros reads as "you have a
+// budget and you are well under it".
+//
+// The percentage here and tokensight_budget_utilization_ratio are the same
+// quantity computed by the same code over the same period boundaries, which is
+// the point — a CLI that disagreed with the gauge would leave no way to tell
+// which one to trust.
+func printBudget(cmd *cobra.Command, budgets []budget.Status) {
+	if len(budgets) == 0 {
+		return
+	}
+	out := cmd.OutOrStdout()
+
+	fmt.Fprintln(out, "\nBudget — calendar periods in local time, recomputed at this moment:")
+
+	var anyUnpriced bool
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	for _, b := range budgets {
+		if b.UnpricedRequests > 0 {
+			anyUnpriced = true
+		}
+		// >= 1.0, not > 1.0: spending exactly the budget has used all of it,
+		// and this has to agree with the alert rule's >= threshold.
+		marker := ""
+		if b.Ratio() >= 1 {
+			marker = "  OVER BUDGET"
+		}
+		fmt.Fprintf(tw, "  %s\tsince %s\t%s of %s\t%.0f%%%s\n",
+			b.Period, b.Start.Format("2006-01-02 15:04 MST"),
+			usd(b.SpentUSD, b.UnpricedRequests), usd(b.LimitUSD, 0),
+			b.Ratio()*100, marker)
+	}
+	tw.Flush()
+
+	if anyUnpriced {
+		fmt.Fprintln(out, "  + some requests in the period use a model with no rate: the percentage is low.")
+	}
 }
 
 // usd formats an estimated cost. A row with unpriced requests gets a marker,

@@ -1,0 +1,119 @@
+# Alerting rules.
+#
+# Two groups, and the split matters. The budget group answers "am I spending
+# more than I meant to". The health group answers "is the number in the budget
+# group real" — because a parser broken by an upstream log-format change
+# produces no spend, a ratio of 0.0, and a permanently green budget alert. A
+# guardrail that cannot tell "under budget" from "blind" is not a guardrail.
+#
+# Every budget rule reads tokensight_budget_utilization_ratio rather than
+# recomputing a threshold from rate(tokensight_estimated_cost_usd_total). The
+# exporter already knows where the calendar period started and what the budget
+# is; a second definition here would drift from the gauge on the dashboard, and
+# the first time anyone noticed would be an argument about which one was right.
+#
+# The ratio is ABSENT, not zero, when no budget is configured, so none of these
+# rules fire for a user who never set one.
+
+groups:
+  - name: tokensight-budget
+    # 1m, not the 15s scrape interval: the ratio only moves when `watch`
+    # ingests new log data, so evaluating it every scrape just re-reads the
+    # same number.
+    interval: 1m
+    rules:
+      - alert: TokensightDailyBudgetWarning
+        expr: tokensight_budget_utilization_ratio{period="daily"} >= 0.8 < 1
+        # 5m of persistence. The gauge is recomputed from SQLite rather than
+        # accumulated, so it cannot flap on its own — but a `watch` restart
+        # mid-scrape shows up as a gap, and `for` keeps that from paging.
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Daily spend at {{ $value | humanizePercentage }} of budget"
+          description: >-
+            Estimated spend since local midnight is
+            {{ $value | humanizePercentage }} of the ${{ with query "tokensight_budget_usd{period='daily'}" }}{{ . | first | value | printf "%.2f" }}{{ end }}
+            daily budget. This is an estimate at standard API rates, and it
+            undercounts while tokensight_unpriced_turns_total is nonzero.
+
+      - alert: TokensightDailyBudgetExceeded
+        # >= 1, matching the "OVER BUDGET" marker in `tokensight report`. The
+        # two have to agree on the boundary or the CLI and the page disagree
+        # about whether the budget was blown.
+        expr: tokensight_budget_utilization_ratio{period="daily"} >= 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Daily budget exceeded ({{ $value | humanizePercentage }})"
+          description: >-
+            Estimated spend since local midnight has passed the daily budget.
+            This resolves on its own at the next local midnight, when the
+            period resets.
+
+      - alert: TokensightWeeklyBudgetExceeded
+        expr: tokensight_budget_utilization_ratio{period="weekly"} >= 1
+        # 15m rather than 5m: a weekly breach is not more urgent for being
+        # noticed ten minutes sooner, and the longer window keeps a restart
+        # during a scrape from generating a page.
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Weekly budget exceeded ({{ $value | humanizePercentage }})"
+          description: >-
+            Estimated spend since Monday 00:00 local has passed the weekly
+            budget. Resolves at the start of next week.
+
+  - name: tokensight-health
+    interval: 1m
+    rules:
+      # The alert that keeps the three above honest. With the exporter down
+      # every budget gauge goes absent, which is indistinguishable from
+      # "configured no budget" and from "spent nothing".
+      - alert: TokensightExporterDown
+        expr: up{job="tokensight"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "tokensight exporter is unreachable"
+          description: >-
+            Prometheus cannot scrape host.docker.internal:9477. `tokensight
+            watch` runs on the host, not in a container — start it there. Every
+            budget alert is blind until this clears.
+
+      - alert: TokensightParseStale
+        # The gauge is a timestamp, so this is "how long since a full pass over
+        # the log dir completed without error". 30m, because an idle machine
+        # still completes passes: `watch` updates parse_state every tick even
+        # when it parses no files, precisely so that "the user stopped typing"
+        # cannot look like "the parser broke".
+        expr: time() - tokensight_last_successful_parse_timestamp_seconds > 1800
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No successful parse of {{ $labels.tool }} logs for 30m"
+          description: >-
+            A parser broken by an upstream log-format change looks exactly like
+            no spend: flat dashboard, zero budget ratio, no alerts. This is the
+            rule that tells the two apart.
+
+      - alert: TokensightUnpricedRequests
+        # Not a rate: this counter is recomputed from SQLite, so a single
+        # unpriced model raises it once and it stays up until a rate is added.
+        # The alert should stay up with it — the budget ratio is undercounting
+        # the whole time.
+        expr: sum(tokensight_unpriced_turns_total) > 0
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $value }} API requests have no price"
+          description: >-
+            internal/pricing has no rate for at least one model in use, so
+            estimated cost — and therefore every budget ratio — is low by an
+            unknown amount. `tokensight report` names the models.

@@ -13,7 +13,7 @@ import (
 
 // Collect implements prometheus.Collector.
 //
-// All seven reads run inside ONE store.Snapshot, so every series in a response
+// All eight reads run inside ONE store.Snapshot, so every series in a response
 // describes the same instant. Without that, a `watch` pass committing between
 // two of these steps produces a scrape whose cost totals and per-session cost
 // histogram disagree — measured at roughly one request's worth of spend on a
@@ -39,6 +39,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			c.collectTurnTokens,
 			c.collectActiveSessions,
 			c.collectToolCalls,
+			c.collectBudget,
 			c.collectHealth,
 		}
 		for _, step := range steps {
@@ -199,6 +200,31 @@ func (c *Collector) collectToolCalls(ctx context.Context, snap *store.Snapshot, 
 	for _, t := range rows {
 		ch <- prometheus.MustNewConstMetric(toolCallsDesc, prometheus.CounterValue,
 			float64(t.Calls), t.Tool, t.AgentTool)
+	}
+	return nil
+}
+
+// collectBudget emits the budget gauges for every configured period.
+//
+// Emitted only for periods with a configured limit. The alternative — a ratio
+// of spend over a zero budget — is +Inf or NaN, which an alert rule reads as a
+// permanent breach and Prometheus may drop entirely; an absent series is the
+// honest statement that no guardrail was set. The dashboard panel renders that
+// absence as "no budget set" rather than as a gap.
+//
+// This gauge is NOT monotonic, unlike the counters around it: it resets to
+// zero at every period boundary, which is the point — a fired budget alert
+// resolves itself at midnight instead of staying lit for a full day after one
+// expensive afternoon.
+func (c *Collector) collectBudget(ctx context.Context, snap *store.Snapshot, ch chan<- prometheus.Metric, now time.Time) error {
+	rows, err := snap.BudgetStatus(ctx, c.opts.Budget, now)
+	if err != nil {
+		return err
+	}
+	for _, st := range rows {
+		period := string(st.Period)
+		ch <- prometheus.MustNewConstMetric(budgetRatioDesc, prometheus.GaugeValue, st.Ratio(), period)
+		ch <- prometheus.MustNewConstMetric(budgetUSDDesc, prometheus.GaugeValue, st.LimitUSD, period)
 	}
 	return nil
 }

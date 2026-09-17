@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/dkhor2003/tokensight/internal/budget"
 	"github.com/dkhor2003/tokensight/internal/store"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -116,6 +117,16 @@ var (
 		"API requests whose model ID has no rate in internal/pricing. Nonzero means tokensight_estimated_cost_usd_total is undercounting.",
 		[]string{"tool", "model"}, nil)
 
+	budgetRatioDesc = prometheus.NewDesc(
+		"tokensight_budget_utilization_ratio",
+		"Current calendar-period spend over the configured budget. Alert on this rather than on rate(tokensight_estimated_cost_usd_total), so the gauge and the alert read one number. Absent when no budget is configured for the period; understates while tokensight_unpriced_turns_total is nonzero.",
+		[]string{"period"}, nil)
+
+	budgetUSDDesc = prometheus.NewDesc(
+		"tokensight_budget_usd",
+		"The configured budget for the period, in USD. A constant echo of the configuration, so a panel can render dollars spent of dollars budgeted and an alert can name the limit it tripped.",
+		[]string{"period"}, nil)
+
 	toolCallsDesc = prometheus.NewDesc(
 		"tokensight_tool_calls_total",
 		"Agent tool invocations, by the tool the agent called.",
@@ -142,6 +153,17 @@ type Options struct {
 	// Below this it is assumed to be a session currently being appended to,
 	// which is normal and not worth a metric that flaps. Default 5 minutes.
 	TruncatedAfter time.Duration
+
+	// Budget is the spending guardrail behind
+	// tokensight_budget_utilization_ratio. The zero value means no budget is
+	// configured, in which case neither budget series is exported and the
+	// scrape does not query for period spend at all.
+	//
+	// Held here rather than read from the environment at scrape time so that
+	// every scrape in a process reports the same limit: a budget that changed
+	// underneath a running exporter would show up as a ratio that jumped with
+	// no change in spend.
+	Budget budget.Budget
 
 	// Timeout bounds the database work for one scrape. A scrape blocked behind
 	// a long write should fail and show up as up=0, not pile up connections
@@ -184,7 +206,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
 		tokensDesc, costDesc, sessionDurationDesc, activeSessionsDesc,
 		sessionCostDesc, turnTokensDesc, lastParseDesc, skippedDesc,
-		unpricedDesc, toolCallsDesc,
+		unpricedDesc, toolCallsDesc, budgetRatioDesc, budgetUSDDesc,
 	} {
 		ch <- d
 	}

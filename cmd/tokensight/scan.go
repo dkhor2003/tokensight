@@ -24,7 +24,7 @@ func newScanCmd() *cobra.Command {
 			"re-reads them automatically; --full forces it by hand.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, st, err := openStore()
+			cfg, st, err := openStore(cmd)
 			if err != nil {
 				return err
 			}
