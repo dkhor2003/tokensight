@@ -115,3 +115,13 @@ CREATE TABLE IF NOT EXISTS parse_state (
     tool    TEXT PRIMARY KEY,
     last_ok INTEGER NOT NULL
 );
+
+-- tokensight schema — v3
+--
+-- Budget periods. tokensight_budget_utilization_ratio asks "what was spent
+-- since local midnight", which filters request_usage on `ts` and nothing else.
+-- idx_usage_tool_project_ts cannot serve that — ts is its third column — so
+-- without this index the budget query degrades to a full scan of the table
+-- that grows fastest, on every scrape, forever. With it, a scrape reads only
+-- the current week's rows no matter how much history is stored.
+CREATE INDEX IF NOT EXISTS idx_usage_ts ON request_usage (ts);
