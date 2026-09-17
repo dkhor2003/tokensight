@@ -49,7 +49,7 @@ func newRootCmd() *cobra.Command {
 	root.PersistentFlags().StringVar(&dbPathFlag, "db", "",
 		"path to the SQLite database (default $TOKENSIGHT_DB or ~/.local/share/tokensight/tokensight.db)")
 
-	root.AddCommand(newScanCmd(), newReportCmd(), newWatchCmd())
+	root.AddCommand(newScanCmd(), newReportCmd(), newWatchCmd(), newNotifyCmd())
 	return root
 }
 
