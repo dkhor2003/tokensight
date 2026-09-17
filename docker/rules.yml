@@ -2,9 +2,14 @@
 #
 # CLAUDE.md draws the line: burn rate and cache hit ratio are PromQL, not
 # metrics, so they do not get collectors. They DO get recording rules, because
-# each is read by more than one panel and M5's budget alert will read the same
-# expression again. Computing a threshold twice in two places is how a gauge
-# and an alert end up disagreeing about whether you are over budget.
+# each is read by more than one panel, and computing the same expression twice
+# in two places is how two panels end up disagreeing.
+#
+# The budget alerts in alerts.yml are NOT built on these. They read
+# tokensight_budget_utilization_ratio straight from the exporter, which knows
+# where the calendar period started and what the budget is; rebuilding that
+# from a rate() here would be a second definition of "over budget", free to
+# drift from the gauge on the dashboard.
 #
 # Both rules only have data from the moment Prometheus starts evaluating them.
 # That is inherent: the counters they read are all-time totals recomputed from
