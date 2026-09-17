@@ -30,10 +30,14 @@ func newWatchCmd() *cobra.Command {
 			"trailing partial line is left for the next pass, and records dedupe on\n" +
 			"their UUID so re-reading a growing file never double-counts.\n\n" +
 			"Metrics are computed from SQLite on every scrape, never cached in\n" +
-			"memory, so restarting this process does not reset a counter.",
+			"memory, so restarting this process does not reset a counter.\n\n" +
+			"With a budget set, tokensight_budget_utilization_ratio is exported for\n" +
+			"each configured period and the alert rules in docker/alerts.yml fire on\n" +
+			"it. Periods are calendar periods in this host's local timezone, so the\n" +
+			"daily ratio resets at midnight and a fired alert resolves with it.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, st, err := openStore()
+			cfg, st, err := openStore(cmd)
 			if err != nil {
 				return err
 			}
@@ -53,6 +57,7 @@ func newWatchCmd() *cobra.Command {
 				Out:      cmd.OutOrStdout(),
 				Metrics: metrics.Options{
 					ActiveWindow: activeWindow,
+					Budget:       cfg.Budget,
 				},
 			})
 		},
@@ -64,6 +69,7 @@ func newWatchCmd() *cobra.Command {
 		"how often to re-scan the log directories")
 	cmd.Flags().DurationVar(&activeWindow, "active-window", 15*time.Minute,
 		"how recently a session must have logged a record to count as active")
+	addBudgetFlags(cmd)
 	cmd.Flags().BoolVar(&full, "full", false,
 		"re-parse every log file on every pass instead of only changed ones")
 
