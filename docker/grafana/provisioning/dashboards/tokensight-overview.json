@@ -393,7 +393,7 @@
       "type": "stat",
       "id": 1,
       "title": "Estimated usage value at API rates",
-      "description": "NOT A BILL. This is what this usage WOULD have cost at standard pay-as-you-go API rates. Claude Code via a Pro or Max subscription is a flat fee with usage limits \u2014 you are not charged per token, so read this as the value the subscription covered. Fast mode and inference_geo:\"us\" cost more and appear nowhere in the logs \u2014 hence \"estimated\". Should match `tokensight report`.",
+      "description": "NOT A BILL. This is what this usage WOULD have cost at pay-as-you-go API rates. Claude Code via a Pro or Max subscription is a flat fee with usage limits \u2014 you are not charged per token, so read this as the value the subscription covered. Fast mode and US-only inference are priced when the logs record them. Should match `tokensight report`.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"

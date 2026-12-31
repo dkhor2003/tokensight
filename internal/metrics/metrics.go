@@ -85,7 +85,7 @@ var (
 
 	costDesc = prometheus.NewDesc(
 		"tokensight_estimated_cost_usd_total",
-		"Estimated value in USD at standard pay-as-you-go API rates. NOT a bill: a Pro or Max subscription is a flat fee, not per-token billing. Excludes models with no rate in internal/pricing; see tokensight_unpriced_turns_total.",
+		"Estimated value in USD at pay-as-you-go API rates. NOT a bill: a Pro or Max subscription is a flat fee, not per-token billing. Excludes models with no rate in internal/pricing; see tokensight_unpriced_turns_total.",
 		[]string{"tool", "model", "project"}, nil)
 
 	sessionDurationDesc = prometheus.NewDesc(

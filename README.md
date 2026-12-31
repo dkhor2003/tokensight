@@ -33,7 +33,7 @@ _Coming soon._
 | Storage | SQLite via [`modernc.org/sqlite`](https://modernc.org/sqlite) (pure Go, no cgo) |
 | Metrics | [Prometheus `client_golang`](https://github.com/prometheus/client_golang) |
 | Dashboards | Grafana + Prometheus via Docker Compose |
-| Alerting | Prometheus Alertmanager _(planned)_ |
+| Alerting | Prometheus Alertmanager |
 
 ---
 
@@ -44,12 +44,61 @@ TokenSight is under active development. The table below reflects what works toda
 | Capability | Status |
 | --- | --- |
 | Claude Code log parsing → SQLite | ✅ Available |
-| `report` — cost and usage summary in your terminal | ✅ Available |
+| `report` — cost and usage by project, model, day or session, as a table or JSON | ✅ Available |
 | Cost estimation from a static pricing table | ✅ Available |
 | `watch` — incremental scanning + `/metrics` endpoint | ✅ Available |
 | Pre-provisioned Grafana dashboard (Docker Compose) | ✅ Available |
 | Budget guardrails and Alertmanager rules | ✅ Available |
 | Codex log parsing | 🚧 Planned |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    logs[("Claude Code logs<br/>~/.claude/projects/**/*.jsonl")]
+
+    subgraph host["Your machine: one static binary"]
+        direction TB
+        cmd["cmd/tokensight<br/>scan · watch · report"]
+        watch["internal/watch<br/>re-scan every 15s, serve HTTP"]
+        scan["internal/scan<br/>find changed files, one transaction each"]
+        parser["internal/parser<br/>one parser per tool"]
+        store["internal/store<br/>all SQLite access, migrations"]
+        pricing["internal/pricing<br/>rate table, computes every cost"]
+        metrics["internal/metrics<br/>/metrics, rebuilt on every scrape"]
+        db[("SQLite<br/>turns · request_usage · tool_calls")]
+    end
+
+    subgraph docker["Docker Compose (optional)"]
+        direction TB
+        prom["Prometheus<br/>history + alert rules"]
+        graf["Grafana<br/>dashboard"]
+        am["Alertmanager<br/>budget + health alerts"]
+    end
+
+    cmd -->|scan| scan
+    cmd -->|watch| watch
+    cmd -->|report| store
+    watch --> scan
+    watch --> metrics
+    scan -->|raw lines| parser
+    logs -->|read only| scan
+    scan -->|parsed rows| store
+    metrics -->|one snapshot per scrape| store
+    store --> pricing
+    store <--> db
+    prom -->|"scrapes 127.0.0.1:9477"| metrics
+    graf -->|queries| prom
+    prom -->|firing alerts| am
+```
+
+Three choices explain most of the design:
+
+- **Usage is stored per API request, not per log line.** Claude Code repeats the same usage on several lines, so `turns` (one row per line), `request_usage` (one row per request) and `tool_calls` are separate tables. Their primary keys make re-scanning safe.
+- **Cost is never stored.** The database holds token counts, and `internal/pricing` turns them into dollars on every read. Correcting a rate corrects all of your history.
+- **Every cost takes the same path.** The report, the dashboard and the budget alert all go through one pricing function, so they cannot disagree.
 
 ---
 
@@ -118,6 +167,8 @@ TokenSight works with zero configuration. Every path below has a sensible defaul
 | `TOKENSIGHT_BUDGET_DAILY_USD` | _unset_ | Daily spend budget in USD. Unset exports no budget metric. |
 | `TOKENSIGHT_BUDGET_WEEKLY_USD` | _unset_ | Weekly spend budget in USD. Unset exports no budget metric. |
 
+**Keep the database.** Claude Code deletes old logs, so for older sessions `tokensight.db` is the only record and cannot be rebuilt. When an upgrade changes the database format, TokenSight first saves a copy next to it, such as `tokensight.db.v0.bak`. You can delete that copy once the new version looks right.
+
 There is no `.env` file. Set these in your shell, or inline for a single command:
 
 ```bash
@@ -165,16 +216,25 @@ tokensight report
 ```
 
 ```
-TOOL         PROJECT     SESSIONS  REQUESTS  TOOL CALLS  INPUT  OUTPUT     CACHE R     CACHE W    TOTAL       EST. COST
+TOOL         PROJECT     SESSIONS  REQUESTS  TOOL CALLS  INPUT  OUTPUT     CACHE R     CACHE W    TOTAL       EST. VALUE
 claude-code  api-server  12        939       987         1,878  1,244,240  150,925,594 3,074,603  155,246,315 $137.32
 claude-code  web-client  7         436       459         872    533,593    62,948,282  1,797,156  65,279,903  $62.79
 claude-code  docs-site   5         14        16          28     3,423      1,175,673   24,499     1,203,623   $0.92
 
 ALL                      24        1389      1462        2,778  1,781,256  215,049,549 4,896,258  221,729,841 $201.03
 
-Estimated cost $201.03 at standard published rates. Fast mode and US-only
-inference bill higher and are not visible in the logs.
+Estimated value $201.03 at pay-as-you-go API rates — not a bill. A Pro or Max subscription is a flat fee, not per-token billing.
 ```
+
+Narrow it down or change the grouping:
+
+```bash
+tokensight report --since 7d             # the last 7 days (12h also works)
+tokensight report --by model             # or: project (default), day, session
+tokensight report --since 7d --by day --json
+```
+
+A session belongs to the project it started in, even if the agent later changes directory.
 
 Token counts come from request-level rows, so the totals match what an API bill would count — not the number of log records.
 
@@ -185,10 +245,12 @@ tokensight watch
 ```
 
 ```
-serving metrics on http://[::]:9477/metrics, scanning every 15s
+serving metrics on http://127.0.0.1:9477/metrics, scanning every 15s
 ```
 
 `watch` re-scans your log directories on an interval and serves Prometheus metrics on port `9477`. It handles log files that are actively being written: a trailing partial line is left for the next pass, and records deduplicate on their UUID so re-reading a growing file never double-counts.
+
+It listens on `127.0.0.1` only, because the metrics include your project names and spend and have no password. Use `--listen` to change that.
 
 Scrape it directly to see what is exported:
 
@@ -222,6 +284,8 @@ tokensight watch                                  # terminal 1 — leave running
 docker compose -f docker/docker-compose.yml up -d # terminal 2
 ```
 
+> **Linux with plain Docker Engine** (not Docker Desktop): containers cannot reach `127.0.0.1` on the host, so start the exporter with `tokensight watch --listen 172.17.0.1:9477`. That is Docker's default bridge address; `docker network inspect bridge` shows yours.
+
 Then open **<http://localhost:3000>**. It lands directly on the dashboard, with no login prompt.
 
 | Service | URL | Notes |
@@ -230,7 +294,7 @@ Then open **<http://localhost:3000>**. It lands directly on the dashboard, with 
 | Prometheus | <http://localhost:9090> | Useful for checking the scrape target is `UP`, and for the Alerts tab. |
 | Alertmanager | <http://localhost:9093> | Firing budget and health alerts. Silence them here. |
 
-All three ports bind to `127.0.0.1` only, so nothing is reachable from your network.
+These ports, and the exporter's own, bind to `127.0.0.1` by default, so nothing is reachable from your network.
 
 ```bash
 docker compose -f docker/docker-compose.yml down    # stop
@@ -285,7 +349,7 @@ Once a budget is set, Prometheus evaluates the rules in [`docker/rules.yml`](doc
 | `TokensightBudgetExceeded` | The budget is spent, for 2m | critical |
 | `TokensightExporterDown` | Prometheus cannot scrape `tokensight watch`, for 5m | critical |
 | `TokensightParseStale` | No successful pass over a log directory in 10m | warning |
-| `TokensightUnpricedModel` | New requests on a model with no price, so cost is undercounted | warning |
+| `TokensightUnpricedModel` | New requests with no published price, so cost is undercounted | warning |
 | `TokensightLogLinesSkipped` | Log lines could not be parsed — usually an upstream format change | warning |
 
 The last four are not decoration. A budget alert that never fires is indistinguishable from being under budget, so the health alerts are what make the budget ones trustworthy.
@@ -322,18 +386,21 @@ All metrics are prefixed `tokensight_` and computed from SQLite on every scrape,
 
 ### These numbers are not a bill
 
-Every dollar figure TokenSight reports is **estimated value at standard pay-as-you-go API rates** — what your usage *would* have cost if you had bought it through the Claude API.
+Every dollar figure TokenSight reports is **estimated value at pay-as-you-go API rates** — what your usage *would* have cost if you had bought it through the Claude API.
 
 **If you use Claude Code through a Claude Pro or Max subscription, you are not charged per token.** You pay a flat subscription fee and your usage is governed by usage limits. TokenSight cannot see how you are billed — nothing in the logs records it — so it prices every token at published API rates regardless. Read the number as the value your subscription covered, not as an amount owed.
 
 The figure is often surprisingly large, and that is expected rather than alarming: agentic coding is dominated by **cache reads**, where the agent re-reads context it already built. Those are the cheapest tokens per unit ($0.50/MTok on Opus 5) but easily 95%+ of the volume, so they add up while costing little each.
 
-### What the estimate does not capture
+### What the estimate covers
 
-Two things that change a real API bill do not appear anywhere in the logs and are therefore not reflected:
+Beyond each model's base rates, three surcharges are applied when the logs record them:
 
-- **Fast mode**, which is billed at a higher rate than standard.
-- **`inference_geo: "us"`**, which applies a multiplier to every token category.
+- **Fast mode**, on models with a published fast rate.
+- **US-only inference** (`inference_geo: "us"`), which adds 10%.
+- **Long prompts** on Haiku 5.5, which cost more above 100,000 tokens.
+
+Requests stored by a version that did not record speed or region are priced at the standard rate. Private discounts and batch pricing are not visible in the logs.
 
 If a cost number looks wrong, the pricing table is the first place to check. A model ID with no known rate is never counted as free — it is reported separately, and surfaced through `tokensight_unpriced_turns_total`.
 

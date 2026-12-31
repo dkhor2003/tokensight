@@ -66,12 +66,18 @@ golangci-lint run
 go vet ./...
 
 # Local observability stack
-docker compose up -d         # starts prometheus + grafana
-docker compose down          # stop and remove containers
+docker compose -f docker/docker-compose.yml up -d    # prometheus, alertmanager, grafana
+docker compose -f docker/docker-compose.yml down     # stop and remove containers
+
+# Alert rules
+docker run --rm -v "$PWD/docker:/d:ro" -w /d --entrypoint promtool \
+  prom/prometheus:v2.55.1 test rules rules_test.yml
 ```
 
 `tokensight watch` must be running on the host (not in Docker) before
-`docker compose up` — Prometheus scrapes `host.docker.internal:9477`.
+`docker compose up` — Prometheus scrapes `host.docker.internal:9477`. It binds
+`127.0.0.1` by default; plain Docker Engine on Linux needs
+`--listen 172.17.0.1:9477`.
 
 ## Architecture
 
@@ -86,9 +92,13 @@ docker compose down          # stop and remove containers
   HTTP handler (`promhttp`). Metrics are computed from SQLite on scrape, not
   cached in memory.
 - `internal/scan/` — walks each tool's log dir, hands files to the matching
-  parser, commits per file. Shared by `scan` and (later) `watch` so discovery
+  parser, commits per file. Shared by `scan` and `watch` so discovery
   rules live in one place. One transaction per file: a SIGINT mid-run leaves
   already-scanned files durably stored.
+- `internal/pricing/` — the rate table and `Cost`, the only place a request is
+  priced. `internal/store/usage.go` calls it for every query, so the report,
+  the counters and the budget gauge share one path. A new pricing rule goes in
+  `pricing.Request` and `usageColumns`, never in a caller.
 - `cmd/tokensight/` — CLI entrypoint and subcommands (Cobra). Keep command
   files thin; business logic belongs in `internal/`.
 - `docker/` — `docker-compose.yml`, `prometheus.yml`, and
@@ -100,9 +110,10 @@ docker compose down          # stop and remove containers
   keyed by `request_id`), and `tool_calls` (one row per agent tool
   invocation, keyed by the provider's tool-use ID). Token and cost
   aggregates read `request_usage`; `tool_calls_total` reads `tool_calls`.
-  Don't collapse them. No migration framework yet — schema changes are
-  additive `ALTER TABLE` statements appended to that file with a version
-  comment.
+  Don't collapse them. `schema.sql` is the frozen v2 base and runs on every
+  open; later changes are appended to the `migrations` list in
+  `internal/store/migrate.go`, which runs each one once (tracked by `PRAGMA
+  user_version`) after backing up a non-empty database.
 
 ## Metrics
 
@@ -226,7 +237,7 @@ new collector.
 
 - Branch naming: `feat/<short-desc>`, `fix/<short-desc>`.
 - Commits: imperative mood, one logical change per commit.
-- Every PR touching `schema.sql` or `internal/metrics/` must update
+- Every PR touching the schema or `internal/metrics/` must update
   `docker/grafana/provisioning/dashboards/` if a panel is affected.
 
 ## Gotchas
@@ -265,10 +276,20 @@ new collector.
   retroactive with no backfill. Do not add a `cost_usd` column: inserts are
   `ON CONFLICT DO NOTHING`, so a re-scan after a price fix would update zero
   rows and report no error.
-- Every cost figure is a **standard-rate** estimate. Fast mode (Opus 5 and
-  4.8 at $10/$50 rather than $5/$25) and `inference_geo: "us"` (1.1x on every
-  token category) both change the real bill and appear nowhere in the JSONL
-  usage object. That is what `estimated_` in the metric name carries.
+- The usage object records `speed` and `inference_geo`, and both change the
+  price (fast mode 2x, US inference 1.1x). Haiku 5.5 also charges 5x for prompts
+  over 100k tokens. Tokens may only be summed before pricing when all of these
+  match, so any query feeding a cost must group by them. Rows stored before
+  parser version 2 have neither field and price at the standard rate.
+- The database is not disposable. Claude Code deletes old logs, so for older
+  sessions it is the only copy: all 26 files behind one real database were gone.
+  Never suggest deleting it to fix a problem; write a migration.
+- Bump the parser's version constant whenever it reads the same line
+  differently. That is what makes the next scan overwrite existing rows
+  (`store.Batch.Overwrite`); otherwise `DO NOTHING` keeps the old values.
+- A record's `cwd` follows the agent's `cd`. The store files every record under
+  the project its session started in (`sessionProjects`), or one session shows up
+  as several projects.
 - `modernc.org/sqlite` is pure-Go (no cgo) — keep it that way so
   `CGO_ENABLED=0` cross-compilation keeps working. Don't swap in
   `mattn/go-sqlite3` without discussing it first.
