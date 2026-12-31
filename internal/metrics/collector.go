@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/dkhor2003/tokensight/internal/model"
-	"github.com/dkhor2003/tokensight/internal/pricing"
 	"github.com/dkhor2003/tokensight/internal/store"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -87,17 +86,16 @@ func (c *Collector) collectUsage(ctx context.Context, snap *store.Snapshot, ch c
 				float64(t.n), u.Tool, modelLabel, u.Project, t.kind)
 		}
 
-		rate, priced := pricing.Lookup(u.Model)
-		if !priced {
-			// No cost series at all for an unpriced model. Emitting 0 would be
-			// a claim that these requests were free, which is the one answer
-			// that is certainly wrong; the counter below is how the gap is
-			// reported instead.
-			unpriced[toolModel{u.Tool, modelLabel}] += u.Requests
-			continue
+		// No cost series at all when nothing was priced. Emitting 0 would be a
+		// claim that these requests were free, which is the one answer that is
+		// certainly wrong; the counter below is how the gap is reported.
+		if u.UnpricedRequests > 0 {
+			unpriced[toolModel{u.Tool, modelLabel}] += u.UnpricedRequests
 		}
-		ch <- prometheus.MustNewConstMetric(costDesc, prometheus.CounterValue,
-			rate.Cost(u.Tokens), u.Tool, modelLabel, u.Project)
+		if u.Requests > u.UnpricedRequests {
+			ch <- prometheus.MustNewConstMetric(costDesc, prometheus.CounterValue,
+				u.CostUSD, u.Tool, modelLabel, u.Project)
+		}
 	}
 
 	for k, n := range unpriced {
@@ -121,43 +119,24 @@ func (c *Collector) collectSessionDurations(ctx context.Context, snap *store.Sna
 
 // collectSessionCosts builds the per-session cost histogram in Go.
 //
-// The only histogram that cannot be bucketed in SQL: cost is never stored, so
-// the dollar value of a session has to be assembled by pricing each model's
-// tokens and summing. Keeping `model` in the grouping matters — a session that
-// used both Opus and Haiku would be mispriced by any collapse that picked one
-// rate for the whole session.
-//
-// A session composed entirely of unpriced models contributes a $0 observation
-// rather than being dropped, so that the histogram's count stays "sessions that
-// used the API". Its _sum is unaffected either way, and the understatement is
-// what tokensight_unpriced_turns_total reports.
+// The only histogram that cannot be bucketed in SQL: cost is never stored, so a
+// session's dollar value exists only after its requests have been priced.
 func (c *Collector) collectSessionCosts(ctx context.Context, snap *store.Snapshot, ch chan<- prometheus.Metric, _ time.Time) error {
-	rows, err := snap.UsageBySessionModel(ctx)
+	rows, err := snap.SessionCosts(ctx)
 	if err != nil {
 		return err
 	}
 
-	type sessionKey struct{ session, tool, project string }
-	costs := map[sessionKey]float64{}
-	for _, r := range rows {
-		k := sessionKey{r.SessionID, r.Tool, r.Project}
-		if rate, priced := pricing.Lookup(r.Model); priced {
-			costs[k] += rate.Cost(r.Tokens)
-		} else if _, seen := costs[k]; !seen {
-			costs[k] = 0
-		}
-	}
-
 	type toolProject struct{ tool, project string }
 	acc := map[toolProject]*histogram{}
-	for k, cost := range costs {
-		tp := toolProject{k.tool, k.project}
+	for _, r := range rows {
+		tp := toolProject{r.Tool, r.Project}
 		h, ok := acc[tp]
 		if !ok {
 			h = newHistogram(SessionCostBuckets)
 			acc[tp] = h
 		}
-		h.observe(cost)
+		h.observe(r.CostUSD)
 	}
 
 	for tp, h := range acc {
@@ -243,20 +222,13 @@ func (c *Collector) collectBudget(ctx context.Context, snap *store.Snapshot, ch 
 			continue
 		}
 
-		rows, err := snap.UsageSince(ctx, p.since)
+		usage, err := snap.UsageSince(ctx, p.since)
 		if err != nil {
 			return err
 		}
 
-		var spend float64
-		for _, r := range rows {
-			if rate, priced := pricing.Lookup(r.Model); priced {
-				spend += rate.Cost(r.Tokens)
-			}
-		}
-
 		ch <- prometheus.MustNewConstMetric(budgetDesc, prometheus.GaugeValue,
-			spend/p.budget, p.label)
+			usage.CostUSD/p.budget, p.label)
 	}
 	return nil
 }

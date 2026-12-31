@@ -27,26 +27,75 @@ type Rate struct {
 	CacheRead    float64
 	CacheWrite5m float64
 	CacheWrite1h float64
+
+	// Surcharges, as a multiple of every rate above. Zero means the provider
+	// publishes none: a fast request is then unpriced, while a long prompt
+	// simply costs the usual rate.
+	Fast       float64
+	LongPrompt float64
+}
+
+// LongPromptTokens is the prompt size (input plus cache reads and writes) above
+// which Rate.LongPrompt applies.
+const LongPromptTokens = 100_000
+
+// usRegionMultiplier applies to every token category when inference is pinned
+// to the US.
+const usRegionMultiplier = 1.1
+
+// Request is everything besides token counts that decides what a request costs.
+// Tokens may be summed across requests only when their Request is identical.
+type Request struct {
+	Model        string
+	Speed        string // "" (not recorded), "standard" or "fast"
+	InferenceGeo string // "us" carries a surcharge; anything else does not
+	LongPrompt   bool   // prompt exceeded LongPromptTokens
+}
+
+// Cost is the single place a request is priced. It reports false when there is
+// no published rate, which callers must count as unpriced rather than free.
+func Cost(r Request, t Tokens) (float64, bool) {
+	rate, ok := Lookup(r.Model)
+	if !ok {
+		return 0, false
+	}
+	usd := rate.Cost(t)
+	switch r.Speed {
+	case "", "standard":
+	case "fast":
+		if rate.Fast == 0 {
+			return 0, false
+		}
+		usd *= rate.Fast
+	default:
+		return 0, false // a new tier: say so rather than guess its price
+	}
+	if r.LongPrompt && rate.LongPrompt != 0 {
+		usd *= rate.LongPrompt
+	}
+	if r.InferenceGeo == "us" {
+		usd *= usRegionMultiplier
+	}
+	return usd, true
 }
 
 // Tokens is a bundle of token counts to be priced. Its fields mirror the
 // columns of `request_usage`.
 //
-// It is valid at any grain — one request, or a whole project's worth of rows
-// — because cost is linear in every term: summing tokens and then multiplying
-// gives exactly the same number as multiplying each row and then summing.
-// That is what makes computing cost at read time cheap; the GROUP BY that
-// already exists only has to include `model`.
+// It is valid at any grain that shares one Request — cost is linear in every
+// term, so summing tokens and then multiplying gives the same number as
+// multiplying each row and then summing. That is what makes computing cost at
+// read time cheap: the GROUP BY only has to include the Request fields.
 //
 // A struct rather than five positional int64 arguments, because two of those
 // five are cache writes that differ only by TTL and transposing them would
 // produce a plausible, silently wrong number.
 type Tokens struct {
-	Input        int64
-	Output       int64
-	CacheRead    int64
-	CacheWrite5m int64
-	CacheWrite1h int64
+	Input        int64 `json:"input"`
+	Output       int64 `json:"output"`
+	CacheRead    int64 `json:"cache_read"`
+	CacheWrite5m int64 `json:"cache_write_5m"`
+	CacheWrite1h int64 `json:"cache_write_1h"`
 }
 
 // Add folds another bundle into t, for accumulating across rows.

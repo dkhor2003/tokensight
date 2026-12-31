@@ -30,6 +30,23 @@ var migrations = []string{
 		FROM session_project sp
 		WHERE sp.session_id = request_usage.session_id AND request_usage.project <> sp.project;
 	DROP TABLE session_project;`,
+
+	// 2: what else decides a request's price, plus the index behind the budget
+	// gauge.
+	//
+	// The index covers every column usageSinceQuery reads, because a plain (ts)
+	// index is ignored by the planner. Measured on 400k rows over a one-day
+	// window: 100ms without covering, 1.5ms with. The cost is a database larger
+	// by roughly the size of request_usage, paid to keep a scrape proportional
+	// to the budget window instead of to all history.
+	//
+	// DROP first: development builds created a narrower idx_usage_ts.
+	`ALTER TABLE request_usage ADD COLUMN speed TEXT NOT NULL DEFAULT '';
+	ALTER TABLE request_usage ADD COLUMN inference_geo TEXT NOT NULL DEFAULT '';
+	DROP INDEX IF EXISTS idx_usage_ts;
+	CREATE INDEX idx_usage_ts ON request_usage (
+		ts, model, speed, inference_geo, input_tokens, output_tokens,
+		cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens);`,
 }
 
 // migrate applies pending migrations in one transaction, first copying a

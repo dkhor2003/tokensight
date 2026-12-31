@@ -200,6 +200,36 @@ func TestCostIsLinear(t *testing.T) {
 	}
 }
 
+func TestCost(t *testing.T) {
+	out := Tokens{Output: 1_000_000}
+	tests := []struct {
+		name string
+		req  Request
+		want float64
+		ok   bool
+	}{
+		{"standard", Request{Model: "claude-opus-5-6", Speed: "standard", InferenceGeo: "global"}, 20, true},
+		{"nothing recorded is standard", Request{Model: "claude-opus-5-6"}, 20, true},
+		{"region not reported is not a surcharge", Request{Model: "claude-opus-5-6", InferenceGeo: "not_available"}, 20, true},
+		{"fast", Request{Model: "claude-opus-5-6", Speed: "fast"}, 40, true},
+		{"US inference", Request{Model: "claude-opus-5-6", InferenceGeo: "us"}, 22, true},
+		{"surcharges stack", Request{Model: "claude-opus-5-6", Speed: "fast", InferenceGeo: "us"}, 44, true},
+		{"long prompt on the model that charges for it", Request{Model: "claude-haiku-5-5", LongPrompt: true}, 2.50, true},
+		{"long prompt elsewhere is free of surcharge", Request{Model: "claude-opus-5-6", LongPrompt: true}, 20, true},
+		{"fast without a published rate is unpriced", Request{Model: "claude-sonnet-5-6", Speed: "fast"}, 0, false},
+		{"an unknown speed is unpriced", Request{Model: "claude-opus-5-6", Speed: "turbo"}, 0, false},
+		{"an unknown model is unpriced", Request{Model: "claude-opus-99"}, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := Cost(tt.req, out)
+			if ok != tt.ok || math.Abs(got-tt.want) > cents {
+				t.Errorf("Cost = %v, %v; want %v, %v", got, ok, tt.want, tt.ok)
+			}
+		})
+	}
+}
+
 // TestTableIsWellFormed guards against a typo in a hand-maintained table:
 // a rate of zero reads as "free" downstream, which is indistinguishable from
 // a model that genuinely cost nothing.

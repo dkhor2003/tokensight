@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -47,14 +48,9 @@ func TestUsageSinceWindow(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var total int64
 			err := st.View(ctx, func(snap *Snapshot) error {
-				rows, err := snap.UsageSince(ctx, tt.since)
-				if err != nil {
-					return err
-				}
-				for _, r := range rows {
-					total += r.Tokens.Output
-				}
-				return nil
+				u, err := snap.UsageSince(ctx, tt.since)
+				total = u.Tokens.Output
+				return err
 			})
 			if err != nil {
 				t.Fatalf("usage since: %v", err)
@@ -66,47 +62,41 @@ func TestUsageSinceWindow(t *testing.T) {
 	}
 }
 
-// TestUsageSinceGroupsByModel guards the grain the caller needs. Cost is never
-// stored, so a window collapsed to a single row would have to be priced at one
-// rate — and a day spent on both Opus and Haiku would be mispriced in whichever
-// direction the collapse chose.
-func TestUsageSinceGroupsByModel(t *testing.T) {
+// TestUsageSincePricesEachRate: requests that differ in model, speed, region or
+// prompt length must be priced apart, not summed and priced at one rate.
+func TestUsageSincePricesEachRate(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 
 	base := time.Unix(1_700_000_000, 0).UTC()
+	req := func(id, modelID, speed, geo string, in, out int64) model.RequestUsage {
+		return model.RequestUsage{RequestID: id, SessionID: "s1", Tool: model.ToolClaudeCode,
+			Model: modelID, Project: "demo", Timestamp: base,
+			Speed: speed, InferenceGeo: geo, InputTokens: in, OutputTokens: out}
+	}
 	if _, err := st.Insert(ctx, Batch{Usage: []model.RequestUsage{
-		{RequestID: "a", SessionID: "s1", Tool: model.ToolClaudeCode, Model: "claude-opus-5",
-			Project: "demo", Timestamp: base, OutputTokens: 10},
-		{RequestID: "b", SessionID: "s1", Tool: model.ToolClaudeCode, Model: "claude-haiku-4-5",
-			Project: "demo", Timestamp: base, OutputTokens: 20},
-		// Same model, a second project: budgets are machine-wide, so this
-		// folds into the opus row rather than splitting it.
-		{RequestID: "c", SessionID: "s2", Tool: model.ToolClaudeCode, Model: "claude-opus-5",
-			Project: "other", Timestamp: base, OutputTokens: 30},
+		req("a", "claude-opus-5-6", "standard", "global", 0, 1_000_000), // $20
+		req("b", "claude-opus-5-6", "fast", "global", 0, 1_000_000),     // $40
+		req("c", "claude-opus-5-6", "", "us", 0, 1_000_000),             // $22
+		req("d", "claude-haiku-5-5", "", "", 100_000, 1_000_000),        // $0.51, at the threshold
+		req("e", "claude-haiku-5-5", "", "", 200_000, 1_000_000),        // $2.60, over it
+		req("f", "claude-haiku-5-5", "fast", "", 0, 1_000_000),          // no published fast rate
 	}}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 
-	var got []ModelTokens
-	if err := st.View(ctx, func(snap *Snapshot) error {
-		var err error
+	var got Usage
+	if err := st.View(ctx, func(snap *Snapshot) (err error) {
 		got, err = snap.UsageSince(ctx, base)
 		return err
 	}); err != nil {
 		t.Fatalf("usage since: %v", err)
 	}
-
-	want := map[string]int64{"claude-opus-5": 40, "claude-haiku-4-5": 20}
-	if len(got) != len(want) {
-		t.Fatalf("got %d rows, want %d: %+v", len(got), len(want), got)
+	if want := 20 + 40 + 22 + 0.51 + 2.60; math.Abs(got.CostUSD-want) > costEpsilon {
+		t.Errorf("cost = %v, want %v", got.CostUSD, want)
 	}
-	for _, r := range got {
-		if w, ok := want[r.Model]; !ok {
-			t.Errorf("unexpected model %q", r.Model)
-		} else if r.Tokens.Output != w {
-			t.Errorf("%s output = %d, want %d", r.Model, r.Tokens.Output, w)
-		}
+	if got.UnpricedRequests != 1 {
+		t.Errorf("unpriced = %d, want 1", got.UnpricedRequests)
 	}
 }
 
@@ -154,7 +144,7 @@ func TestUsageSinceSeeksTheTimestampIndex(t *testing.T) {
 	if !strings.Contains(joined, "SEARCH") || !strings.Contains(joined, "idx_usage_ts") {
 		t.Errorf("budget window does not seek idx_usage_ts; plan was:\n  %s\n\n"+
 			"every scrape would then read all of request_usage rather than the "+
-			"current period. Check the covering index in schema.sql and the "+
+			"current period. Check the covering index in migrate.go and the "+
 			"unary plus in GROUP BY +model.", joined)
 	}
 	if strings.Contains(joined, "idx_usage_model") {

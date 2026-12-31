@@ -34,7 +34,9 @@ const syntheticModel = "<synthetic>"
 // claudeCodeParserVersion is bumped whenever this parser reads the same log
 // line differently. Stored per file, it is what forces a re-read of logs an
 // older tokensight already marked as parsed. See Parser.Version.
-const claudeCodeParserVersion = 1
+//
+// 2: reads speed and inference_geo.
+const claudeCodeParserVersion = 2
 
 // NewClaudeCode returns the Claude Code parser.
 func NewClaudeCode() *ClaudeCode { return &ClaudeCode{} }
@@ -71,10 +73,12 @@ type ccMessage struct {
 }
 
 type ccUsage struct {
-	InputTokens         int64 `json:"input_tokens"`
-	OutputTokens        int64 `json:"output_tokens"`
-	CacheReadTokens     int64 `json:"cache_read_input_tokens"`
-	CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
+	InputTokens         int64  `json:"input_tokens"`
+	OutputTokens        int64  `json:"output_tokens"`
+	CacheReadTokens     int64  `json:"cache_read_input_tokens"`
+	CacheCreationTokens int64  `json:"cache_creation_input_tokens"`
+	Speed               string `json:"speed"`
+	InferenceGeo        string `json:"inference_geo"`
 	CacheCreation       *struct {
 		Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
 		Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
@@ -259,6 +263,8 @@ func buildUsage(rec ccRecord, u *ccUsage, project string) model.RequestUsage {
 		Model:           normalizeModel(rec),
 		Project:         project,
 		Timestamp:       rec.Timestamp,
+		Speed:           u.Speed,
+		InferenceGeo:    u.InferenceGeo,
 		InputTokens:     u.InputTokens,
 		OutputTokens:    u.OutputTokens,
 		CacheReadTokens: u.CacheReadTokens,

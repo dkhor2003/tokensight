@@ -12,10 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/dkhor2003/tokensight/internal/model"
-	"github.com/dkhor2003/tokensight/internal/pricing"
 
 	_ "modernc.org/sqlite" // pure-Go driver; keeps CGO_ENABLED=0 builds working
 )
@@ -147,7 +145,8 @@ func (s *Store) Insert(ctx context.Context, b Batch) (InsertResult, error) {
 	usageStmt, err := prepareInsert(ctx, tx, b.Overwrite, "request_usage",
 		"request_id", "session_id", "tool", "model", "project", "ts",
 		"input_tokens", "output_tokens", "cache_read_tokens",
-		"cache_write_5m_tokens", "cache_write_1h_tokens")
+		"cache_write_5m_tokens", "cache_write_1h_tokens",
+		"speed", "inference_geo")
 	if err != nil {
 		return res, fmt.Errorf("prepare usage insert: %w", err)
 	}
@@ -158,7 +157,8 @@ func (s *Store) Insert(ctx context.Context, b Batch) (InsertResult, error) {
 			u.RequestID, u.SessionID, u.Tool, nullStr(u.Model),
 			projectFor(projects, u.SessionID, u.Project),
 			u.Timestamp.UTC().Unix(), u.InputTokens, u.OutputTokens,
-			u.CacheReadTokens, u.CacheWrite5mTokens, u.CacheWrite1hTokens)
+			u.CacheReadTokens, u.CacheWrite5mTokens, u.CacheWrite1hTokens,
+			u.Speed, u.InferenceGeo)
 		if err != nil {
 			return res, fmt.Errorf("insert usage %s: %w", u.RequestID, err)
 		}
@@ -292,301 +292,6 @@ func projectFor(projects map[string]string, sessionID, own string) string {
 		return p
 	}
 	return own
-}
-
-// ModelUsage is per-(tool, model, project) token totals.
-//
-// This is the finest grain at which cost can be computed, because a rate is a
-// property of the model. It is also exactly the label set that
-// tokensight_tokens_total and tokensight_estimated_cost_usd_total carry, so
-// the metrics collector reads these rows directly rather than re-deriving
-// them from a coarser summary.
-type ModelUsage struct {
-	Tool    string
-	Model   string // empty when the record carried no model ID
-	Project string
-
-	Requests int64
-	Tokens   pricing.Tokens
-
-	FirstSeen time.Time
-	LastSeen  time.Time
-}
-
-// UsageByModel returns token totals grouped by tool, model and project.
-//
-// Reading `request_usage` and not `turns` is the whole point of the two-table
-// split: one API request writes several records, each repeating the same
-// usage block, so a turn-grained sum inflates tokens (and therefore cost) by
-// about 1.83x on a real log tree.
-//
-// Cost is not selected here and is not stored anywhere. It is multiplied in
-// by the caller from internal/pricing, which is safe at this grain because
-// cost is linear in every token term — see pricing.Tokens.
-func (s *Snapshot) UsageByModel(ctx context.Context) ([]ModelUsage, error) {
-	// ORDER BY, not just GROUP BY: SQLite does not promise group order, and
-	// "scan twice, diff the report" is the idempotency check this project
-	// leans on. Deterministic row order makes that diff meaningful.
-	rows, err := s.q.QueryContext(ctx, `
-		SELECT tool, model, project,
-		       COUNT(*)                        AS requests,
-		       COALESCE(SUM(input_tokens), 0),
-		       COALESCE(SUM(output_tokens), 0),
-		       COALESCE(SUM(cache_read_tokens), 0),
-		       COALESCE(SUM(cache_write_5m_tokens), 0),
-		       COALESCE(SUM(cache_write_1h_tokens), 0),
-		       MIN(ts), MAX(ts)
-		FROM request_usage
-		GROUP BY tool, model, project
-		ORDER BY tool, model, project`)
-	if err != nil {
-		return nil, fmt.Errorf("query usage by model: %w", err)
-	}
-	defer rows.Close()
-
-	var out []ModelUsage
-	for rows.Next() {
-		var m ModelUsage
-		var modelID sql.NullString // NULL for records with no model
-		var first, last int64
-		if err := rows.Scan(&m.Tool, &modelID, &m.Project, &m.Requests,
-			&m.Tokens.Input, &m.Tokens.Output, &m.Tokens.CacheRead,
-			&m.Tokens.CacheWrite5m, &m.Tokens.CacheWrite1h,
-			&first, &last); err != nil {
-			return nil, fmt.Errorf("scan usage by model: %w", err)
-		}
-		m.Model = modelID.String
-		m.FirstSeen = time.Unix(first, 0).UTC()
-		m.LastSeen = time.Unix(last, 0).UTC()
-		out = append(out, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate usage by model: %w", err)
-	}
-	return out, nil
-}
-
-// ProjectSummary is one row of the `report` table.
-type ProjectSummary struct {
-	Tool     string
-	Project  string
-	Sessions int64
-	Requests int64
-	ToolCall int64
-
-	Tokens pricing.Tokens
-
-	// CostUSD is an estimate, recomputed from the pricing table on every
-	// call. It EXCLUDES the requests counted in UnpricedRequests, so a
-	// nonzero UnpricedRequests means this figure undercounts.
-	CostUSD          float64
-	UnpricedRequests int64
-
-	FirstSeen time.Time
-	LastSeen  time.Time
-}
-
-// TotalTokens sums every token type in the row.
-func (p ProjectSummary) TotalTokens() int64 {
-	return p.Tokens.Input + p.Tokens.Output + p.Tokens.CacheRead +
-		p.Tokens.CacheWrite5m + p.Tokens.CacheWrite1h
-}
-
-// UnpricedModel is a model ID that internal/pricing has no rate for, with the
-// number of API requests it accounts for.
-//
-// The count is requests, not log records, even though the metric built on it
-// in M3 is named tokensight_unpriced_turns_total — the name is the Grafana
-// contract, but counting records would inflate it by the same ~1.83x the
-// schema exists to avoid and would make the number unusable for judging how
-// much of the cost estimate is missing.
-type UnpricedModel struct {
-	Tool     string
-	Model    string // empty means the log carried no model ID at all
-	Requests int64
-}
-
-// Summary is everything `report` prints.
-type Summary struct {
-	Projects []ProjectSummary
-
-	// Unpriced is empty when every stored model has a rate. Anything here
-	// means the cost figures above are low, and by how much is unknowable
-	// without adding the rate — which is why it is surfaced rather than
-	// silently folded into the totals as zero.
-	Unpriced []UnpricedModel
-}
-
-// TotalCostUSD sums the estimated cost of every project.
-func (s Summary) TotalCostUSD() float64 {
-	var total float64
-	for _, p := range s.Projects {
-		total += p.CostUSD
-	}
-	return total
-}
-
-// Summarize returns per-(tool, project) totals with estimated cost.
-//
-// Tradeoff: three small aggregates joined in Go rather than one wide query
-// with correlated subqueries. Session and tool-call counts live at different
-// grains from usage, so a single join would fan rows out and inflate the
-// token sums — the classic way this kind of report goes quietly wrong. Three
-// indexed scans over a local SQLite file is the cheaper mistake.
-//
-// A Snapshot method, not a Store one: the three aggregates are read at three
-// different moments, and outside a shared transaction a concurrent `watch`
-// commit between them would produce a report whose session count came from a
-// different instant than its token totals.
-//
-// Cost of growth: the usage scan is the one that grows with history. It is
-// covered by idx_usage_tool_project_ts and aggregates in SQLite rather than
-// shipping rows to Go, so /metrics can call this per scrape. If a future
-// change makes it a full table scan over months of sessions, this is the
-// query to put behind a rollup table.
-func (s *Snapshot) Summarize(ctx context.Context) (Summary, error) {
-	var sum Summary
-
-	usage, err := s.UsageByModel(ctx)
-	if err != nil {
-		return sum, err
-	}
-
-	byKey := map[string]*ProjectSummary{}
-	var order []string
-	unpriced := map[string]*UnpricedModel{}
-	var unpricedOrder []string
-
-	for _, u := range usage {
-		k := u.Tool + "\x00" + u.Project
-		p, ok := byKey[k]
-		if !ok {
-			p = &ProjectSummary{Tool: u.Tool, Project: u.Project,
-				FirstSeen: u.FirstSeen, LastSeen: u.LastSeen}
-			byKey[k] = p
-			order = append(order, k)
-		}
-
-		p.Requests += u.Requests
-		p.Tokens.Add(u.Tokens)
-		if u.FirstSeen.Before(p.FirstSeen) {
-			p.FirstSeen = u.FirstSeen
-		}
-		if u.LastSeen.After(p.LastSeen) {
-			p.LastSeen = u.LastSeen
-		}
-
-		// An unknown model contributes its tokens to the row but no cost, and
-		// says so. Treating a missing rate as zero would report the requests
-		// as free, which is the one answer that is certainly wrong.
-		rate, priced := pricing.Lookup(u.Model)
-		if !priced {
-			p.UnpricedRequests += u.Requests
-			mk := u.Tool + "\x00" + u.Model
-			if m, seen := unpriced[mk]; seen {
-				m.Requests += u.Requests
-			} else {
-				unpriced[mk] = &UnpricedModel{Tool: u.Tool, Model: u.Model, Requests: u.Requests}
-				unpricedOrder = append(unpricedOrder, mk)
-			}
-			continue
-		}
-		p.CostUSD += rate.Cost(u.Tokens)
-	}
-
-	// Distinct sessions per (tool, project) — from turns, because a session
-	// with no assistant request still happened.
-	sessRows, err := s.q.QueryContext(ctx, `
-		SELECT tool, project, COUNT(DISTINCT session_id)
-		FROM turns GROUP BY tool, project ORDER BY tool, project`)
-	if err != nil {
-		return sum, fmt.Errorf("query session counts: %w", err)
-	}
-	defer sessRows.Close()
-	for sessRows.Next() {
-		var tool, project string
-		var n int64
-		if err := sessRows.Scan(&tool, &project, &n); err != nil {
-			return sum, fmt.Errorf("scan session counts: %w", err)
-		}
-		k := tool + "\x00" + project
-		if p, ok := byKey[k]; ok {
-			p.Sessions = n
-		} else {
-			byKey[k] = &ProjectSummary{Tool: tool, Project: project, Sessions: n}
-			order = append(order, k)
-		}
-	}
-	if err := sessRows.Err(); err != nil {
-		return sum, fmt.Errorf("iterate session counts: %w", err)
-	}
-
-	// Tool calls join through turns to reach project; tool_calls itself
-	// carries only `tool`, since project would be a third denormalized column
-	// serving nothing but this one report row.
-	callRows, err := s.q.QueryContext(ctx, `
-		SELECT t.tool, t.project, COUNT(*)
-		FROM tool_calls c JOIN turns t ON t.uuid = c.turn_uuid
-		GROUP BY t.tool, t.project ORDER BY t.tool, t.project`)
-	if err != nil {
-		return sum, fmt.Errorf("query tool call counts: %w", err)
-	}
-	defer callRows.Close()
-	for callRows.Next() {
-		var tool, project string
-		var n int64
-		if err := callRows.Scan(&tool, &project, &n); err != nil {
-			return sum, fmt.Errorf("scan tool call counts: %w", err)
-		}
-		if p, ok := byKey[tool+"\x00"+project]; ok {
-			p.ToolCall = n
-		}
-	}
-	if err := callRows.Err(); err != nil {
-		return sum, fmt.Errorf("iterate tool call counts: %w", err)
-	}
-
-	sum.Projects = make([]ProjectSummary, 0, len(order))
-	seen := map[string]bool{}
-	for _, k := range order {
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		sum.Projects = append(sum.Projects, *byKey[k])
-	}
-
-	sum.Unpriced = make([]UnpricedModel, 0, len(unpricedOrder))
-	for _, k := range unpricedOrder {
-		sum.Unpriced = append(sum.Unpriced, *unpriced[k])
-	}
-	return sum, nil
-}
-
-// Summarize returns per-(tool, project) totals with estimated cost, read from
-// a single consistent snapshot.
-func (s *Store) Summarize(ctx context.Context) (Summary, error) {
-	var sum Summary
-	err := s.View(ctx, func(snap *Snapshot) error {
-		var err error
-		sum, err = snap.Summarize(ctx)
-		return err
-	})
-	return sum, err
-}
-
-// UsageByModel returns token totals grouped by tool, model and project.
-//
-// Convenience wrapper for callers that need exactly this one aggregate; a
-// caller reading several must use View so they share a snapshot.
-func (s *Store) UsageByModel(ctx context.Context) ([]ModelUsage, error) {
-	var out []ModelUsage
-	err := s.View(ctx, func(snap *Snapshot) error {
-		var err error
-		out, err = snap.UsageByModel(ctx)
-		return err
-	})
-	return out, err
 }
 
 // CountRows returns the row count of a known table, for tests and `scan`

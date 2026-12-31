@@ -102,18 +102,18 @@ func TestSummarize(t *testing.T) {
 		t.Fatalf("insert: %v", err)
 	}
 
-	sum, err := st.Summarize(ctx)
+	sum, err := st.Summarize(ctx, SummaryOptions{})
 	if err != nil {
 		t.Fatalf("summarize: %v", err)
 	}
-	if len(sum.Projects) != 1 {
-		t.Fatalf("summary rows = %d, want 1", len(sum.Projects))
+	if len(sum.Rows) != 1 {
+		t.Fatalf("summary rows = %d, want 1", len(sum.Rows))
 	}
 	if len(sum.Unpriced) != 0 {
 		t.Errorf("unpriced = %+v, want none (claude-opus-5 is in the table)", sum.Unpriced)
 	}
 
-	got := sum.Projects[0]
+	got := sum.Rows[0]
 	tests := []struct {
 		field string
 		got   int64
@@ -121,7 +121,7 @@ func TestSummarize(t *testing.T) {
 	}{
 		{"sessions", got.Sessions, 1},
 		{"requests", got.Requests, 1},
-		{"tool calls", got.ToolCall, 2},
+		{"tool calls", got.ToolCalls, 2},
 		{"input tokens", got.Tokens.Input, 2},
 		{"output tokens", got.Tokens.Output, 297},
 		{"cache read", got.Tokens.CacheRead, 14188},
@@ -134,8 +134,8 @@ func TestSummarize(t *testing.T) {
 			t.Errorf("%s = %d, want %d", tt.field, tt.got, tt.want)
 		}
 	}
-	if got.Tool != model.ToolClaudeCode || got.Project != "demo" {
-		t.Errorf("labels = %s/%s, want claude-code/demo", got.Tool, got.Project)
+	if got.Tool != model.ToolClaudeCode || got.Key != "demo" {
+		t.Errorf("labels = %s/%s, want claude-code/demo", got.Tool, got.Key)
 	}
 
 	// Opus 5: $5/$25 in and out, $0.50 cache read, $10 1h cache write.
@@ -184,17 +184,17 @@ func TestSummarizeCostIsRecomputedNotStored(t *testing.T) {
 
 	// Two calls over unchanged rows must agree, since both recompute from the
 	// same table and the same static rates.
-	first, err := st.Summarize(ctx)
+	first, err := st.Summarize(ctx, SummaryOptions{})
 	if err != nil {
 		t.Fatalf("first summarize: %v", err)
 	}
-	second, err := st.Summarize(ctx)
+	second, err := st.Summarize(ctx, SummaryOptions{})
 	if err != nil {
 		t.Fatalf("second summarize: %v", err)
 	}
-	if first.TotalCostUSD() != second.TotalCostUSD() {
+	if first.Total.CostUSD != second.Total.CostUSD {
 		t.Errorf("cost changed between calls: %v then %v",
-			first.TotalCostUSD(), second.TotalCostUSD())
+			first.Total.CostUSD, second.Total.CostUSD)
 	}
 }
 
@@ -227,14 +227,14 @@ func TestSummarizeUnpricedModel(t *testing.T) {
 		t.Fatalf("insert: %v", err)
 	}
 
-	sum, err := st.Summarize(ctx)
+	sum, err := st.Summarize(ctx, SummaryOptions{})
 	if err != nil {
 		t.Fatalf("summarize must not fail on an unknown model: %v", err)
 	}
-	if len(sum.Projects) != 1 {
-		t.Fatalf("summary rows = %d, want 1", len(sum.Projects))
+	if len(sum.Rows) != 1 {
+		t.Fatalf("summary rows = %d, want 1", len(sum.Rows))
 	}
-	got := sum.Projects[0]
+	got := sum.Rows[0]
 
 	// Tokens are ground truth and include every request regardless of price.
 	if want := int64(1_750_000); got.TotalTokens() != want {
@@ -304,28 +304,28 @@ func TestUsageByModelSplitsByModel(t *testing.T) {
 	// 2M Haiku output at $5/MTok plus 1M Opus output at $25/MTok. Blending
 	// the two models into one row would have priced all 3M tokens at a single
 	// rate — $15 at Haiku's, $75 at Opus's, neither of them right.
-	sum, err := st.Summarize(ctx)
+	sum, err := st.Summarize(ctx, SummaryOptions{})
 	if err != nil {
 		t.Fatalf("summarize: %v", err)
 	}
-	if want := 2*5.0 + 1*25.0; math.Abs(sum.TotalCostUSD()-want) > costEpsilon {
-		t.Errorf("total cost = %v, want %v", sum.TotalCostUSD(), want)
+	if want := 2*5.0 + 1*25.0; math.Abs(sum.Total.CostUSD-want) > costEpsilon {
+		t.Errorf("total cost = %v, want %v", sum.Total.CostUSD, want)
 	}
 }
 
 func TestSummarizeEmpty(t *testing.T) {
-	sum, err := openTestStore(t).Summarize(context.Background())
+	sum, err := openTestStore(t).Summarize(context.Background(), SummaryOptions{})
 	if err != nil {
 		t.Fatalf("summarize empty: %v", err)
 	}
-	if len(sum.Projects) != 0 {
-		t.Errorf("rows = %d, want 0", len(sum.Projects))
+	if len(sum.Rows) != 0 {
+		t.Errorf("rows = %d, want 0", len(sum.Rows))
 	}
 	if len(sum.Unpriced) != 0 {
 		t.Errorf("unpriced = %d, want 0", len(sum.Unpriced))
 	}
-	if sum.TotalCostUSD() != 0 {
-		t.Errorf("cost = %v, want 0", sum.TotalCostUSD())
+	if sum.Total.CostUSD != 0 {
+		t.Errorf("cost = %v, want 0", sum.Total.CostUSD)
 	}
 }
 

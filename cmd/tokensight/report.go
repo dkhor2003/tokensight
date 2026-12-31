@@ -1,10 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
+	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/dkhor2003/tokensight/internal/store"
 
@@ -12,101 +16,140 @@ import (
 )
 
 func newReportCmd() *cobra.Command {
-	return &cobra.Command{
+	var (
+		by     string
+		since  string
+		asJSON bool
+	)
+
+	cmd := &cobra.Command{
 		Use:   "report",
 		Short: "Print a usage and cost summary from the stored data",
-		Long: "Summarizes stored sessions, token usage and estimated cost per tool and\n" +
-			"project. Token counts come from request-level rows, so the totals here\n" +
-			"are what an API bill would count, not the number of log records.\n\n" +
+		Long: "Summarizes stored sessions, token usage and estimated cost. Token counts\n" +
+			"come from request-level rows, so the totals here are what an API bill\n" +
+			"would count, not the number of log records.\n\n" +
 			"The dollar figure is NOT A BILL: it is what the usage would have cost\n" +
-			"at standard pay-as-you-go API rates. A Claude Pro or Max subscription\n" +
-			"is a flat fee with usage limits, not per-token billing, and nothing in\n" +
-			"the logs records which applies to you.\n\n" +
+			"at pay-as-you-go API rates. A Claude Pro or Max subscription is a flat\n" +
+			"fee with usage limits, not per-token billing, and nothing in the logs\n" +
+			"records which applies to you.\n\n" +
 			"It is recomputed from the static rate table in internal/pricing on\n" +
-			"every run. Modifiers that the logs do not record (fast mode, US-only\n" +
-			"inference) are not applied, and a model with no rate is reported\n" +
-			"separately rather than being counted as free.",
+			"every run. A request with no published rate is reported separately\n" +
+			"rather than being counted as free.",
+		Example: "  tokensight report --since 7d --by day\n" +
+			"  tokensight report --by model --json",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts := store.SummaryOptions{By: by}
+			if since != "" {
+				d, err := parseSince(since)
+				if err != nil {
+					return err
+				}
+				opts.Since = time.Now().Add(-d)
+			}
+
 			_, st, err := openStore()
 			if err != nil {
 				return err
 			}
 			defer closeStore(cmd, st)
 
-			sum, err := st.Summarize(cmd.Context())
+			sum, err := st.Summarize(cmd.Context(), opts)
 			if err != nil {
 				return err
 			}
-			printReport(cmd, sum)
+			if asJSON {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(sum)
+			}
+			printReport(cmd, sum, opts)
 			return nil
 		},
 	}
+
+	cmd.Flags().StringVar(&by, "by", store.ByProject, "group by project, model, day or session")
+	cmd.Flags().StringVar(&since, "since", "", "only count the last period, e.g. 7d or 12h (default all history)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON instead of a table")
+	return cmd
 }
 
-func printReport(cmd *cobra.Command, sum store.Summary) {
+// parseSince reads a Go duration, plus "7d" because time.ParseDuration stops at
+// hours.
+func parseSince(s string) (time.Duration, error) {
+	var d time.Duration
+	var err error
+	if days, ok := strings.CutSuffix(s, "d"); ok {
+		var n int
+		n, err = strconv.Atoi(days)
+		d = time.Duration(n) * 24 * time.Hour
+	} else {
+		d, err = time.ParseDuration(s)
+	}
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("--since %q: want a period such as 7d or 12h", s)
+	}
+	return d, nil
+}
+
+func printReport(cmd *cobra.Command, sum store.Summary, opts store.SummaryOptions) {
 	out := cmd.OutOrStdout()
 
-	if len(sum.Projects) == 0 {
+	if len(sum.Rows) == 0 {
+		if !opts.Since.IsZero() {
+			fmt.Fprintf(out, "No usage since %s.\n", opts.Since.Format("2006-01-02 15:04"))
+			return
+		}
 		fmt.Fprintln(out, "No data yet. Run `tokensight scan` first.")
 		return
 	}
 
-	rows := sum.Projects
+	rows := sum.Rows
 
-	// Biggest consumer first — the question this table answers is "where is
-	// it going", and that is almost always the top row. Cost, not tokens, is
-	// the sort key now that cost exists: a million cache reads on Haiku and a
-	// million output tokens on Opus are three orders of magnitude apart.
+	// Biggest consumer first, because the question is "where is it going" —
+	// except by day, which only reads as a timeline.
 	//
-	// The tool tiebreak is not cosmetic. Re-running `scan` and diffing the
-	// report is this project's idempotency check, so the ordering has to be
-	// total — two projects with equal cost must not be able to swap places
-	// between runs and look like a change.
+	// The ordering has to be total: re-running `scan` and diffing the report is
+	// this project's idempotency check, so two equal rows must not swap places.
 	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].CostUSD != rows[j].CostUSD {
-			return rows[i].CostUSD > rows[j].CostUSD
+		a, b := rows[i], rows[j]
+		if opts.By != store.ByDay {
+			if a.CostUSD != b.CostUSD {
+				return a.CostUSD > b.CostUSD
+			}
+			if a.TotalTokens() != b.TotalTokens() {
+				return a.TotalTokens() > b.TotalTokens()
+			}
 		}
-		if rows[i].TotalTokens() != rows[j].TotalTokens() {
-			return rows[i].TotalTokens() > rows[j].TotalTokens()
+		if a.Key != b.Key {
+			return a.Key < b.Key
 		}
-		if rows[i].Project != rows[j].Project {
-			return rows[i].Project < rows[j].Project
-		}
-		return rows[i].Tool < rows[j].Tool
+		return a.Tool < b.Tool
 	})
 
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "TOOL\tPROJECT\tSESSIONS\tREQUESTS\tTOOL CALLS\tINPUT\tOUTPUT\tCACHE R\tCACHE W\tTOTAL\tEST. VALUE")
-
-	var tot store.ProjectSummary
+	fmt.Fprintf(tw, "TOOL\t%s\tSESSIONS\tREQUESTS\tTOOL CALLS\tINPUT\tOUTPUT\tCACHE R\tCACHE W\tTOTAL\tEST. VALUE\n",
+		strings.ToUpper(opts.By))
 	for _, r := range rows {
-		cacheWrite := r.Tokens.CacheWrite5m + r.Tokens.CacheWrite1h
-		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Tool, r.Project, r.Sessions, r.Requests, r.ToolCall,
-			comma(r.Tokens.Input), comma(r.Tokens.Output),
-			comma(r.Tokens.CacheRead), comma(cacheWrite), comma(r.TotalTokens()),
-			usd(r.CostUSD, r.UnpricedRequests))
-
-		tot.Sessions += r.Sessions
-		tot.Requests += r.Requests
-		tot.ToolCall += r.ToolCall
-		tot.Tokens.Add(r.Tokens)
-		tot.CostUSD += r.CostUSD
-		tot.UnpricedRequests += r.UnpricedRequests
+		if r.Key == "" {
+			r.Key = "unknown"
+		}
+		printRow(tw, r)
 	}
-
 	fmt.Fprintf(tw, "\t\t\t\t\t\t\t\t\t\t\n")
-	fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
-		"ALL", "", tot.Sessions, tot.Requests, tot.ToolCall,
-		comma(tot.Tokens.Input), comma(tot.Tokens.Output),
-		comma(tot.Tokens.CacheRead),
-		comma(tot.Tokens.CacheWrite5m+tot.Tokens.CacheWrite1h),
-		comma(tot.TotalTokens()),
-		usd(tot.CostUSD, tot.UnpricedRequests))
+	sum.Total.Tool = "ALL"
+	printRow(tw, sum.Total)
 	tw.Flush()
 
 	printUnpriced(cmd, sum)
+}
+
+func printRow(w io.Writer, r store.SummaryRow) {
+	fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		r.Tool, r.Key, r.Sessions, r.Requests, r.ToolCalls,
+		comma(r.Tokens.Input), comma(r.Tokens.Output), comma(r.Tokens.CacheRead),
+		comma(r.Tokens.CacheWrite5m+r.Tokens.CacheWrite1h), comma(r.TotalTokens()),
+		usd(r.CostUSD, r.UnpricedRequests))
 }
 
 // printUnpriced names the models whose cost is missing from the table above.
@@ -119,10 +162,9 @@ func printUnpriced(cmd *cobra.Command, sum store.Summary) {
 	out := cmd.OutOrStdout()
 
 	if len(sum.Unpriced) == 0 {
-		fmt.Fprintf(out, "\nEstimated value %s at standard API rates — not a bill. "+
-			"A Pro or Max subscription is a flat fee, not per-token billing.\n"+
-			"Fast mode and US-only inference bill higher and are not visible in the logs.\n",
-			usd(sum.TotalCostUSD(), 0))
+		fmt.Fprintf(out, "\nEstimated value %s at pay-as-you-go API rates — not a bill. "+
+			"A Pro or Max subscription is a flat fee, not per-token billing.\n",
+			usd(sum.Total.CostUSD, 0))
 		return
 	}
 
@@ -142,7 +184,7 @@ func printUnpriced(cmd *cobra.Command, sum store.Summary) {
 	}
 
 	fmt.Fprintf(out, "\nEstimated value %s UNDERCOUNTS: %s request(s) use a model with no "+
-		"rate in internal/pricing.\n", usd(sum.TotalCostUSD(), 0), comma(total))
+		"rate in internal/pricing.\n", usd(sum.Total.CostUSD, 0), comma(total))
 	for _, m := range missing {
 		name := m.Model
 		if name == "" {

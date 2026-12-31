@@ -30,6 +30,7 @@ func TestClaudeCodeParseFile(t *testing.T) {
 
 		wantTurns     int
 		wantUsageRows int
+		wantSpeed     string
 		wantToolCalls int
 		wantIgnored   int
 		wantTokens    int64
@@ -40,6 +41,7 @@ func TestClaudeCodeParseFile(t *testing.T) {
 			name:          "real session collapses repeated usage blocks",
 			file:          "session.jsonl",
 			wantTurns:     5, // 1 user + 4 assistant; ai-title is ignored
+			wantSpeed:     "standard",
 			wantUsageRows: 2, // NOT 4 — three records share one request
 			wantToolCalls: 6, // 2 in request A, 4 parallel in request B
 			wantIgnored:   1,
@@ -88,6 +90,9 @@ func TestClaudeCodeParseFile(t *testing.T) {
 			var tokens int64
 			for _, u := range res.Usage {
 				tokens += u.TotalTokens()
+				if u.Speed != tt.wantSpeed {
+					t.Errorf("speed = %q, want %q", u.Speed, tt.wantSpeed)
+				}
 			}
 			if tokens != tt.wantTokens {
 				t.Errorf("total tokens = %d, want %d", tokens, tt.wantTokens)

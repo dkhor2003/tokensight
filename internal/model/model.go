@@ -58,6 +58,10 @@ type RequestUsage struct {
 	Project   string
 	Timestamp time.Time
 
+	// Both change the price. Empty when the log predates them.
+	Speed        string // "standard" | "fast"
+	InferenceGeo string // "global" | "us"
+
 	InputTokens        int64
 	OutputTokens       int64
 	CacheReadTokens    int64
