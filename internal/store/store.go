@@ -7,9 +7,11 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/dkhor2003/tokensight/internal/model"
@@ -54,7 +56,12 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
-	return &Store{db: db}, nil
+	st := &Store{db: db}
+	if err := st.migrate(context.Background(), path); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return st, nil
 }
 
 // Close releases the database handle.
@@ -80,6 +87,14 @@ type Batch struct {
 	// transaction, a crash in between would leave the file marked done with its
 	// rows missing — and change detection would never look at it again.
 	File *FileState
+
+	// Overwrite replaces rows that already exist instead of keeping them. Set
+	// when a newer parser re-reads a file, which is the only time the same key
+	// can legitimately carry different values.
+	//
+	// shortcut: a row the newer parser no longer produces is left behind;
+	// delete by file if a parser fix ever needs to remove rows.
+	Overwrite bool
 }
 
 // InsertResult reports what a batch actually changed, which is how `scan`
@@ -92,7 +107,7 @@ type InsertResult struct {
 
 // Insert writes a batch in a single transaction.
 //
-// Every statement is INSERT ... ON CONFLICT DO NOTHING against a primary key
+// Unless b.Overwrite is set, every statement is INSERT ... ON CONFLICT DO NOTHING against a primary key
 // that is stable across runs (record UUID, request ID, tool-use ID), so
 // re-scanning the same logs inserts zero rows rather than double-counting.
 // A partially-written file is therefore safe to re-read: rows already stored
@@ -106,66 +121,63 @@ func (s *Store) Insert(ctx context.Context, b Batch) (InsertResult, error) {
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after a successful Commit
 
-	turnStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO turns (uuid, request_id, session_id, tool, model, project, role, is_sidechain, ts)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (uuid) DO NOTHING`)
+	projects, err := sessionProjects(ctx, tx, b)
+	if err != nil {
+		return res, err
+	}
+
+	turnStmt, err := prepareInsert(ctx, tx, b.Overwrite, "turns",
+		"uuid", "request_id", "session_id", "tool", "model", "project", "role", "is_sidechain", "ts")
 	if err != nil {
 		return res, fmt.Errorf("prepare turns insert: %w", err)
 	}
 	defer turnStmt.Close()
 
 	for _, t := range b.Turns {
-		r, err := turnStmt.ExecContext(ctx,
+		n, err := turnStmt.exec(ctx,
 			t.UUID, nullStr(t.RequestID), t.SessionID, t.Tool, nullStr(t.Model),
-			t.Project, t.Role, boolInt(t.IsSidechain), t.Timestamp.UTC().Unix())
+			projectFor(projects, t.SessionID, t.Project), t.Role,
+			boolInt(t.IsSidechain), t.Timestamp.UTC().Unix())
 		if err != nil {
 			return res, fmt.Errorf("insert turn %s: %w", t.UUID, err)
 		}
-		n, _ := r.RowsAffected()
 		res.TurnsInserted += n
 	}
 
-	usageStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO request_usage (
-			request_id, session_id, tool, model, project, ts,
-			input_tokens, output_tokens, cache_read_tokens,
-			cache_write_5m_tokens, cache_write_1h_tokens)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (request_id) DO NOTHING`)
+	usageStmt, err := prepareInsert(ctx, tx, b.Overwrite, "request_usage",
+		"request_id", "session_id", "tool", "model", "project", "ts",
+		"input_tokens", "output_tokens", "cache_read_tokens",
+		"cache_write_5m_tokens", "cache_write_1h_tokens")
 	if err != nil {
 		return res, fmt.Errorf("prepare usage insert: %w", err)
 	}
 	defer usageStmt.Close()
 
 	for _, u := range b.Usage {
-		r, err := usageStmt.ExecContext(ctx,
-			u.RequestID, u.SessionID, u.Tool, nullStr(u.Model), u.Project,
+		n, err := usageStmt.exec(ctx,
+			u.RequestID, u.SessionID, u.Tool, nullStr(u.Model),
+			projectFor(projects, u.SessionID, u.Project),
 			u.Timestamp.UTC().Unix(), u.InputTokens, u.OutputTokens,
 			u.CacheReadTokens, u.CacheWrite5mTokens, u.CacheWrite1hTokens)
 		if err != nil {
 			return res, fmt.Errorf("insert usage %s: %w", u.RequestID, err)
 		}
-		n, _ := r.RowsAffected()
 		res.UsageInserted += n
 	}
 
-	callStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO tool_calls (id, turn_uuid, tool, ts, agent_tool)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (id) DO NOTHING`)
+	callStmt, err := prepareInsert(ctx, tx, b.Overwrite, "tool_calls",
+		"id", "turn_uuid", "tool", "ts", "agent_tool")
 	if err != nil {
 		return res, fmt.Errorf("prepare tool_calls insert: %w", err)
 	}
 	defer callStmt.Close()
 
 	for _, c := range b.ToolCalls {
-		r, err := callStmt.ExecContext(ctx,
+		n, err := callStmt.exec(ctx,
 			c.ID, c.TurnUUID, c.Tool, c.Timestamp.UTC().Unix(), c.AgentTool)
 		if err != nil {
 			return res, fmt.Errorf("insert tool call %s: %w", c.ID, err)
 		}
-		n, _ := r.RowsAffected()
 		res.ToolCallsInserted += n
 	}
 
@@ -179,6 +191,107 @@ func (s *Store) Insert(ctx context.Context, b Batch) (InsertResult, error) {
 		return res, fmt.Errorf("commit: %w", err)
 	}
 	return res, nil
+}
+
+// insertStmt inserts a row, optionally replacing the one already there.
+type insertStmt struct {
+	insert  *sql.Stmt
+	replace *sql.Stmt // nil unless overwriting
+}
+
+// prepareInsert builds the statements for one table. cols[0] is the primary
+// key; table and column names are constants in this file, never input.
+func prepareInsert(ctx context.Context, tx *sql.Tx, overwrite bool, table string, cols ...string) (*insertStmt, error) {
+	query := "INSERT INTO " + table + " (" + strings.Join(cols, ", ") + ") VALUES (?" +
+		strings.Repeat(", ?", len(cols)-1) + ") ON CONFLICT (" + cols[0] + ") DO "
+
+	var s insertStmt
+	var err error
+	if s.insert, err = tx.PrepareContext(ctx, query+"NOTHING"); err != nil {
+		return nil, err
+	}
+	if overwrite {
+		set := make([]string, 0, len(cols)-1)
+		for _, c := range cols[1:] {
+			set = append(set, c+" = excluded."+c)
+		}
+		if s.replace, err = tx.PrepareContext(ctx, query+"UPDATE SET "+strings.Join(set, ", ")); err != nil {
+			s.insert.Close()
+			return nil, err
+		}
+	}
+	return &s, nil
+}
+
+// exec returns the number of NEW rows. A replaced row counts as zero, so an
+// upgrade's re-read is not reported to the user as new activity.
+func (s *insertStmt) exec(ctx context.Context, args ...any) (int64, error) {
+	r, err := s.insert.ExecContext(ctx, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, err := r.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 && s.replace != nil {
+		_, err = s.replace.ExecContext(ctx, args...)
+	}
+	return n, err
+}
+
+func (s *insertStmt) Close() {
+	s.insert.Close()
+	if s.replace != nil {
+		s.replace.Close()
+	}
+}
+
+// sessionProjects maps each session in the batch to the project it started in.
+//
+// A record's own working directory follows the agent's `cd`, so taking it at
+// face value scatters one session over several projects. Resolved here rather
+// than in a parser because a session can span files (subagent logs), and only
+// the store sees the ones already read. On a tie the batch wins, so that a newer
+// parser can correct a project name.
+func sessionProjects(ctx context.Context, tx *sql.Tx, b Batch) (map[string]string, error) {
+	type start struct {
+		ts      int64
+		project string
+	}
+	first := map[string]start{}
+	for _, t := range b.Turns {
+		ts := t.Timestamp.UTC().Unix()
+		if s, ok := first[t.SessionID]; t.Project != model.ProjectUnknown && (!ok || ts < s.ts) {
+			first[t.SessionID] = start{ts, t.Project}
+		}
+	}
+
+	out := make(map[string]string, len(first))
+	for id, s := range first {
+		var stored start
+		err := tx.QueryRowContext(ctx, `
+			SELECT ts, project FROM turns
+			WHERE session_id = ? AND project <> ?
+			ORDER BY ts, rowid LIMIT 1`, id, model.ProjectUnknown).Scan(&stored.ts, &stored.project)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("look up project of session %s: %w", id, err)
+		}
+		if err == nil && stored.ts < s.ts {
+			s = stored
+		}
+		out[id] = s.project
+	}
+	return out, nil
+}
+
+// projectFor returns the session's project, or the record's own when the batch
+// says nothing better.
+func projectFor(projects map[string]string, sessionID, own string) string {
+	if p, ok := projects[sessionID]; ok {
+		return p
+	}
+	return own
 }
 
 // ModelUsage is per-(tool, model, project) token totals.

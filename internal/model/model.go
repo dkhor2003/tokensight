@@ -12,6 +12,9 @@ const (
 	ToolCodex      = "codex"
 )
 
+// ProjectUnknown is the project of a record that carried no working directory.
+const ProjectUnknown = "unknown"
+
 // Skip reasons. Closed set — these become the `reason` label on
 // tokensight_log_lines_skipped_total, so they must never carry an error
 // string or any other unbounded value.
@@ -34,7 +37,7 @@ type Turn struct {
 	SessionID   string
 	Tool        string
 	Model       string // empty for user records
-	Project     string // basename of cwd, never a full path
+	Project     string // basename of cwd, never a full path; the store files it under the session's first
 	Role        string // "user" | "assistant"
 	IsSidechain bool   // subagent turn; still billable
 	Timestamp   time.Time

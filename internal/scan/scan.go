@@ -98,14 +98,14 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opts Options)
 		// One query for the whole tool rather than a lookup per file: the
 		// connection pool is pinned to a single connection, so N round trips
 		// would serialize against the very inserts this pass is about to make.
-		var known map[string]store.FileState
-		if !opts.Full {
-			known, err = st.FileStates(ctx, p.Tool())
-			if err != nil {
-				tr.Errs = append(tr.Errs, err)
-				rep.Tools = append(rep.Tools, tr)
-				continue
-			}
+		//
+		// Loaded even for a Full pass, which ignores it for skipping but still
+		// needs the old parser version to know whether to overwrite.
+		known, err := st.FileStates(ctx, p.Tool())
+		if err != nil {
+			tr.Errs = append(tr.Errs, err)
+			rep.Tools = append(rep.Tools, tr)
+			continue
 		}
 
 		for _, path := range files {
@@ -127,7 +127,8 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opts Options)
 				continue
 			}
 
-			if prev, ok := known[path]; ok && prev.Unchanged(info.Size(), info.ModTime(), p.Version()) {
+			prev, seen := known[path]
+			if !opts.Full && seen && prev.Unchanged(info.Size(), info.ModTime(), p.Version()) {
 				tr.FilesUnchanged++
 				continue
 			}
@@ -148,6 +149,7 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opts Options)
 
 			ins, err := st.Insert(ctx, store.Batch{
 				Turns: res.Turns, Usage: res.Usage, ToolCalls: res.ToolCalls,
+				Overwrite: seen && prev.ParserVersion < p.Version(),
 				File: &store.FileState{
 					Path:                 path,
 					Tool:                 p.Tool(),

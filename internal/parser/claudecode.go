@@ -298,11 +298,11 @@ func decodeBlocks(raw json.RawMessage) []ccContentBlock {
 // now, revisit if it bites.
 func projectFromCWD(cwd string) string {
 	if cwd == "" {
-		return "unknown"
+		return model.ProjectUnknown
 	}
 	base := filepath.Base(filepath.Clean(cwd))
 	if base == "." || base == string(filepath.Separator) || base == "" {
-		return "unknown"
+		return model.ProjectUnknown
 	}
 	return base
 }
