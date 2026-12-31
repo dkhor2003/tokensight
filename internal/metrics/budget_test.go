@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dkhor2003/tokensight/internal/config"
 	"github.com/dkhor2003/tokensight/internal/model"
 	"github.com/dkhor2003/tokensight/internal/store"
 )
@@ -25,13 +26,13 @@ const (
 func TestBudgetUtilization(t *testing.T) {
 	tests := []struct {
 		name   string
-		budget Budget
+		budget config.Budget
 		want   map[string]float64
 		absent []string
 	}{
 		{
 			name:   "both periods configured",
-			budget: Budget{DailyUSD: 46, WeeklyUSD: 92},
+			budget: config.Budget{DailyUSD: 46, WeeklyUSD: 92},
 			// Every fixture request is inside both windows, so the two ratios
 			// differ only by their denominator.
 			want: map[string]float64{
@@ -41,13 +42,13 @@ func TestBudgetUtilization(t *testing.T) {
 		},
 		{
 			name:   "only daily configured",
-			budget: Budget{DailyUSD: 23},
+			budget: config.Budget{DailyUSD: 23},
 			want:   map[string]float64{budgetKeyDaily: 1},
 			absent: []string{budgetKeyWeekly},
 		},
 		{
 			name:   "only weekly configured",
-			budget: Budget{WeeklyUSD: 10},
+			budget: config.Budget{WeeklyUSD: 10},
 			// Over budget reads above 1 rather than clamping: an alert wants to
 			// know by how much, and clamping would make 100% and 300% the same
 			// number on the dashboard.
@@ -60,7 +61,7 @@ func TestBudgetUtilization(t *testing.T) {
 			// limit they never set, which is the one reading that is certainly
 			// wrong; absent lets Grafana say "no budget set" and gives the
 			// alert nothing to fire on.
-			budget: Budget{},
+			budget: config.Budget{},
 			absent: []string{budgetKeyDaily, budgetKeyWeekly},
 		},
 	}
@@ -127,7 +128,7 @@ func TestBudgetCountsOnlyTheCurrentPeriod(t *testing.T) {
 	}
 
 	got := gather(t, NewCollector(st, Options{
-		Budget:   Budget{DailyUSD: 10, WeeklyUSD: 10},
+		Budget:   config.Budget{DailyUSD: 10, WeeklyUSD: 10},
 		Location: time.UTC,
 		Now:      func() time.Time { return fixedNow },
 	}))
@@ -164,7 +165,7 @@ func TestBudgetCountsOnlyTheCurrentPeriod(t *testing.T) {
 // side.
 func TestBudgetUndercountsUnpricedModels(t *testing.T) {
 	got := gather(t, seededWith(t, Options{
-		Budget:   Budget{DailyUSD: 100},
+		Budget:   config.Budget{DailyUSD: 100},
 		Location: time.UTC,
 	}))
 

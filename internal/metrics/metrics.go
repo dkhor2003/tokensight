@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/dkhor2003/tokensight/internal/config"
 	"github.com/dkhor2003/tokensight/internal/store"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -140,21 +141,6 @@ var (
 		nil, nil)
 )
 
-// Budget is the configured spend ceiling for each period, in USD.
-//
-// Zero means unset, and an unset period produces no series at all. A budget of
-// $0 has no meaningful ratio (+Inf), and exporting 0 instead would state that
-// the user is under a limit they never chose — the one reading that is
-// certainly wrong, and the same argument that keeps unpriced models out of
-// estimated_cost_usd_total.
-//
-// Declared here rather than reusing config.Budget so this package keeps
-// depending only on store, model and pricing; the caller converts.
-type Budget struct {
-	DailyUSD  float64
-	WeeklyUSD float64
-}
-
 // Options configures the collector.
 type Options struct {
 	// ActiveWindow is how recently a session must have produced a record to
@@ -178,7 +164,7 @@ type Options struct {
 	// The zero value exports no budget series, which is the right behavior for
 	// a user who has not set one: the Grafana gauge reads "no budget set" and
 	// the Alertmanager rule has nothing to fire on.
-	Budget Budget
+	Budget config.Budget
 
 	// Location is the timezone whose calendar defines a budget period. Default
 	// time.Local, because a budget is stated in the user's own day ("$20 a

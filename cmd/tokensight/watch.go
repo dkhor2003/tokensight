@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"os"
 	"os/signal"
 	"syscall"
@@ -64,8 +63,8 @@ func newWatchCmd() *cobra.Command {
 			if cmd.Flags().Changed("budget-weekly") {
 				budget.WeeklyUSD = budgetWeekly
 			}
-			if budget.DailyUSD < 0 || budget.WeeklyUSD < 0 {
-				return errors.New("budget cannot be negative")
+			if err := budget.Validate(); err != nil {
+				return err
 			}
 
 			return watch.Run(ctx, cfg, st, watch.Options{
@@ -75,10 +74,7 @@ func newWatchCmd() *cobra.Command {
 				Out:      cmd.OutOrStdout(),
 				Metrics: metrics.Options{
 					ActiveWindow: activeWindow,
-					Budget: metrics.Budget{
-						DailyUSD:  budget.DailyUSD,
-						WeeklyUSD: budget.WeeklyUSD,
-					},
+					Budget:       budget,
 				},
 			})
 		},

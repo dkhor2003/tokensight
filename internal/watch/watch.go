@@ -105,6 +105,9 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opts Options)
 
 	errCh := make(chan error, 1)
 	go func() {
+		// loop may already have taken the one value; closing keeps the final
+		// receive in Run from blocking forever after a server failure.
+		defer close(errCh)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("serve %s: %w", ln.Addr(), err)
 			return

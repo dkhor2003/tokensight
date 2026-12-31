@@ -238,7 +238,7 @@ func (c *Collector) collectBudget(ctx context.Context, snap *store.Snapshot, ch 
 
 	for _, p := range periods {
 		if p.budget <= 0 {
-			// No budget, no series. See metrics.Budget for why this is not a
+			// No budget, no series. See config.Budget for why this is not a
 			// zero.
 			continue
 		}

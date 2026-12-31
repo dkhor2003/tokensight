@@ -52,6 +52,19 @@ func TestBudgetFromEnv(t *testing.T) {
 			wantErrOn:  EnvBudgetWeeklyUSD,
 			expectFail: true,
 		},
+		{
+			// ParseFloat accepts "NaN", and NaN < 0 is false.
+			name:       "NaN is an error, not a budget that never alerts",
+			daily:      "NaN",
+			wantErrOn:  EnvBudgetDailyUSD,
+			expectFail: true,
+		},
+		{
+			name:       "infinity is an error",
+			weekly:     "Inf",
+			wantErrOn:  EnvBudgetWeeklyUSD,
+			expectFail: true,
+		},
 	}
 
 	for _, tt := range tests {

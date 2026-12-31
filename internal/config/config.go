@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,9 +24,9 @@ const (
 // Budget env vars. Dollars per period, e.g. "20" or "12.50".
 //
 // Env rather than a config file because a budget is two scalars, and rather
-// than a column in SQLite because the database is a derived artifact the user
-// can delete and rebuild from the logs — settings that live in it would not
-// survive that.
+// than a column in SQLite because the database holds what the logs said, not
+// what the user configured. (It is NOT disposable: Claude Code deletes old logs,
+// so for older sessions the database is the only copy.)
 const (
 	EnvBudgetDailyUSD  = "TOKENSIGHT_BUDGET_DAILY_USD"
 	EnvBudgetWeeklyUSD = "TOKENSIGHT_BUDGET_WEEKLY_USD"
@@ -41,6 +42,19 @@ const (
 type Budget struct {
 	DailyUSD  float64
 	WeeklyUSD float64
+}
+
+// Validate rejects amounts that would silently disable the budget alert.
+//
+// NaN needs naming: strconv.ParseFloat accepts it, every comparison against it
+// is false, so it passes a "< 0" check and then never fires an alert.
+func (b Budget) Validate() error {
+	for _, v := range []float64{b.DailyUSD, b.WeeklyUSD} {
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("budget %v is not a dollar amount of zero or more", v)
+		}
+	}
+	return nil
 }
 
 // Config holds resolved absolute paths.
@@ -95,8 +109,8 @@ func budgetFromEnv(key string) (float64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%s=%q: not a dollar amount: %w", key, raw, err)
 	}
-	if v < 0 {
-		return 0, fmt.Errorf("%s=%q: budget cannot be negative", key, raw)
+	if err := (Budget{DailyUSD: v}).Validate(); err != nil {
+		return 0, fmt.Errorf("%s=%q: %w", key, raw, err)
 	}
 	return v, nil
 }

@@ -90,11 +90,10 @@ func (r *Result) skip(reason string) {
 	r.Skipped[reason]++
 }
 
-// Merge folds another result into r, for accumulating across files.
-func (r *Result) Merge(o Result) {
-	r.Turns = append(r.Turns, o.Turns...)
-	r.Usage = append(r.Usage, o.Usage...)
-	r.ToolCalls = append(r.ToolCalls, o.ToolCalls...)
+// MergeCounts folds another result's counters into r, for accumulating across
+// files. Rows are left out: a scan commits them per file, and keeping them would
+// hold the whole log tree in memory.
+func (r *Result) MergeCounts(o Result) {
 	r.Ignored += o.Ignored
 	r.PartialTail = r.PartialTail || o.PartialTail
 	for reason, n := range o.Skipped {

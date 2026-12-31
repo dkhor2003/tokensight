@@ -144,7 +144,7 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opts Options)
 			if res.PartialTail {
 				tr.PartialTails++
 			}
-			tr.Parsed.Merge(res)
+			tr.Parsed.MergeCounts(res)
 
 			ins, err := st.Insert(ctx, store.Batch{
 				Turns: res.Turns, Usage: res.Usage, ToolCalls: res.ToolCalls,
