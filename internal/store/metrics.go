@@ -10,7 +10,6 @@ import (
 
 	"github.com/dkhor2003/tokensight/internal/budget"
 	"github.com/dkhor2003/tokensight/internal/model"
-	"github.com/dkhor2003/tokensight/internal/pricing"
 )
 
 // Snapshot is a consistent read view of the database.
@@ -159,61 +158,6 @@ func (s *Snapshot) TurnTokens(ctx context.Context, bounds []float64) ([]ToolMode
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate turn tokens: %w", err)
-	}
-	return out, nil
-}
-
-// SessionModelUsage is one session's token usage on one model.
-type SessionModelUsage struct {
-	SessionID string
-	Tool      string
-	Project   string
-	Model     string // empty when the log carried no model ID
-
-	Tokens pricing.Tokens
-}
-
-// UsageBySessionModel returns token totals grouped by session AND model.
-//
-// This is the one metric query that cannot be bucketed in SQL: cost is never
-// stored, so the dollar value of a session has to be assembled in Go by
-// pricing each model's tokens and summing. The grouping must therefore keep
-// `model` — collapsing a session to a single row would force every token in it
-// through one rate, and a session that used both Opus and Haiku would be
-// mispriced in whichever direction the collapse chose.
-//
-// Cost of growth: this is the only scrape query whose result set scales with
-// history, at O(sessions x models) rows. On a local log tree that is thousands
-// of rows, which is cheap; if it stops being cheap, this is the query to put
-// behind a per-session rollup table rather than the ones above.
-func (s *Snapshot) UsageBySessionModel(ctx context.Context) ([]SessionModelUsage, error) {
-	rows, err := s.q.QueryContext(ctx, `
-		SELECT session_id, tool, project, COALESCE(model, ''),
-		       COALESCE(SUM(input_tokens), 0),
-		       COALESCE(SUM(output_tokens), 0),
-		       COALESCE(SUM(cache_read_tokens), 0),
-		       COALESCE(SUM(cache_write_5m_tokens), 0),
-		       COALESCE(SUM(cache_write_1h_tokens), 0)
-		FROM request_usage
-		GROUP BY session_id, tool, project, model
-		ORDER BY tool, project, session_id, model`)
-	if err != nil {
-		return nil, fmt.Errorf("query usage by session: %w", err)
-	}
-	defer rows.Close()
-
-	var out []SessionModelUsage
-	for rows.Next() {
-		var u SessionModelUsage
-		if err := rows.Scan(&u.SessionID, &u.Tool, &u.Project, &u.Model,
-			&u.Tokens.Input, &u.Tokens.Output, &u.Tokens.CacheRead,
-			&u.Tokens.CacheWrite5m, &u.Tokens.CacheWrite1h); err != nil {
-			return nil, fmt.Errorf("scan usage by session: %w", err)
-		}
-		out = append(out, u)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate usage by session: %w", err)
 	}
 	return out, nil
 }
@@ -453,151 +397,28 @@ func (s *Store) ParseHealth(ctx context.Context, truncatedBefore time.Time) ([]P
 	return out, err
 }
 
-// PeriodUsage is one model's token usage inside the current budget periods.
-//
-// Both windows come back on one row because the weekly window contains the
-// daily one: the query below is a single range scan from the start of the
-// week, with the day's totals picked out by conditional sums. Two queries
-// would scan the week's rows twice and — worse — could straddle midnight and
-// report a daily total that is not a subset of the weekly one.
-type PeriodUsage struct {
-	Model string // empty when the log carried no model ID
-
-	Daily          pricing.Tokens
-	DailyRequests  int64
-	Weekly         pricing.Tokens
-	WeeklyRequests int64
-}
-
-// usageInPeriodsQuery is the budget query, named so the plan test can EXPLAIN
-// the exact text that runs rather than a paraphrase of it.
-//
-// INDEXED BY is a deliberate override of the query planner, and the only one
-// in this package. Left to itself SQLite scans all of idx_usage_model, because
-// that index already delivers rows in GROUP BY order and saves it a sort — a
-// trade that is right for a query reading all of history and badly wrong for
-// one reading a week of it. Measured on a synthetic 200k-request database
-// (about a year of heavy use): 88.9ms for the planner's choice against 2.56ms
-// with the range scan, and the first number grows with total history while the
-// second stays flat at one week's rows.
-//
-// The cost of the hint is that this query fails outright if idx_usage_ts is
-// missing, instead of quietly running 35x slower on every scrape. That is the
-// direction the failure should point.
-const usageInPeriodsQuery = `
-		SELECT COALESCE(model, ''),
-		       COALESCE(SUM(CASE WHEN ts >= ? THEN input_tokens          ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN ts >= ? THEN output_tokens         ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN ts >= ? THEN cache_read_tokens     ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN ts >= ? THEN cache_write_5m_tokens ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN ts >= ? THEN cache_write_1h_tokens ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN ts >= ? THEN 1                     ELSE 0 END), 0),
-		       COALESCE(SUM(input_tokens), 0),
-		       COALESCE(SUM(output_tokens), 0),
-		       COALESCE(SUM(cache_read_tokens), 0),
-		       COALESCE(SUM(cache_write_5m_tokens), 0),
-		       COALESCE(SUM(cache_write_1h_tokens), 0),
-		       COUNT(*)
-		FROM request_usage INDEXED BY idx_usage_ts
-		WHERE ts >= ?
-		GROUP BY model
-		ORDER BY model`
-
-// UsageInPeriods returns per-model token totals for the current day and week.
-//
-// Grouped by model and nothing else: the budget is machine-wide, so tool and
-// project would only add rows to sum back up in Go. Model has to stay, because
-// a rate is a property of the model and cost cannot be computed above that
-// grain.
-//
-// Cost of growth: this runs on every scrape and reads only a bounded slice of
-// history — one week — so its cost is flat in total history rather than linear
-// in it. That holds only because of idx_usage_ts (schema v3) and the INDEXED
-// BY hint below; idx_usage_tool_project_ts cannot serve a filter on ts alone,
-// since ts is its third column.
-func (s *Snapshot) UsageInPeriods(ctx context.Context, dayStart, weekStart time.Time) ([]PeriodUsage, error) {
-	from := weekStart
-	if dayStart.Before(from) {
-		from = dayStart
-	}
-
-	day := dayStart.UTC().Unix()
-	rows, err := s.q.QueryContext(ctx, usageInPeriodsQuery,
-		day, day, day, day, day, day, from.UTC().Unix())
-	if err != nil {
-		return nil, fmt.Errorf("query usage in periods: %w", err)
-	}
-	defer rows.Close()
-
-	var out []PeriodUsage
-	for rows.Next() {
-		var u PeriodUsage
-		if err := rows.Scan(&u.Model,
-			&u.Daily.Input, &u.Daily.Output, &u.Daily.CacheRead,
-			&u.Daily.CacheWrite5m, &u.Daily.CacheWrite1h, &u.DailyRequests,
-			&u.Weekly.Input, &u.Weekly.Output, &u.Weekly.CacheRead,
-			&u.Weekly.CacheWrite5m, &u.Weekly.CacheWrite1h, &u.WeeklyRequests); err != nil {
-			return nil, fmt.Errorf("scan usage in periods: %w", err)
-		}
-		out = append(out, u)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate usage in periods: %w", err)
-	}
-	return out, nil
-}
-
 // BudgetStatus returns period-to-date spend against each configured limit.
 //
 // Only periods with a limit are returned, and an unconfigured budget does not
-// touch the database at all — a user who never set one pays nothing for the
-// feature on every scrape.
+// touch the database at all.
 //
-// One query regardless of which periods are configured: a daily-only budget
-// reads a week of rows it does not need, which is a week of rows — bounded,
-// and cheaper than a second query shape to maintain and test.
-//
-// Spend is priced here rather than in SQL for the same reason as everywhere
-// else in this package: cost is not a column. Unpriced models contribute
-// their requests to Status.UnpricedRequests and no dollars, so the ratio
-// understates rather than inventing a rate — an alert that fires late is
-// recoverable, one calibrated against a made-up number is not.
+// Spend comes from UsageSince, and so from the same pricing path as the report
+// and the cost counter. One query per period: both are bounded range scans on
+// idx_usage_ts, and the shared snapshot and `now` keep the day a subset of the
+// week.
 func (s *Snapshot) BudgetStatus(ctx context.Context, b budget.Budget, now time.Time) ([]budget.Status, error) {
-	if !b.Configured() {
-		return nil, nil
-	}
-
-	dayStart := b.Start(budget.Daily, now)
-	weekStart := b.Start(budget.Weekly, now)
-
-	rows, err := s.UsageInPeriods(ctx, dayStart, weekStart)
-	if err != nil {
-		return nil, err
-	}
-
-	out := make([]budget.Status, 0, len(budget.Periods()))
+	var out []budget.Status
 	for _, p := range budget.Periods() {
 		if !b.IsSet(p) {
 			continue
 		}
-		st := budget.Status{Period: p, Start: b.Start(p, now), LimitUSD: b.Limit(p)}
-
-		for _, u := range rows {
-			tokens, requests := u.Weekly, u.WeeklyRequests
-			if p == budget.Daily {
-				tokens, requests = u.Daily, u.DailyRequests
-			}
-			if requests == 0 {
-				continue
-			}
-			rate, priced := pricing.Lookup(u.Model)
-			if !priced {
-				st.UnpricedRequests += requests
-				continue
-			}
-			st.SpentUSD += rate.Cost(tokens)
+		start := b.Start(p, now)
+		u, err := s.UsageSince(ctx, start)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, st)
+		out = append(out, budget.Status{Period: p, Start: start, LimitUSD: b.Limit(p),
+			SpentUSD: u.CostUSD, UnpricedRequests: u.UnpricedRequests})
 	}
 	return out, nil
 }

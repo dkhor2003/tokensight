@@ -58,6 +58,34 @@ func TestRunIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestRunCorrectsRowsFromOlderParser: a parser fix must reach rows an older
+// version already stored, on a --full pass as well as a normal one.
+func TestRunCorrectsRowsFromOlderParser(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(fmt.Sprintf("full=%v", full), func(t *testing.T) {
+			ctx := context.Background()
+			cfg, st := testEnv(t, "../parser/testdata/claude-code/session.jsonl")
+			if _, err := Run(ctx, cfg, st, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.DB().Exec(`UPDATE request_usage SET speed = 'wrong';
+				UPDATE scan_files SET parser_version = 0`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Run(ctx, cfg, st, Options{Full: full}); err != nil {
+				t.Fatal(err)
+			}
+			var wrong int
+			if err := st.DB().QueryRow(`SELECT COUNT(*) FROM request_usage WHERE speed = 'wrong'`).Scan(&wrong); err != nil {
+				t.Fatal(err)
+			}
+			if wrong != 0 {
+				t.Errorf("%d row(s) kept the older parser's value", wrong)
+			}
+		})
+	}
+}
+
 // TestRunMissingLogDir: a tool that isn't installed is a normal state, not an
 // error. It must be reported rather than silently looking like zero spend.
 func TestRunMissingLogDir(t *testing.T) {

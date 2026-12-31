@@ -79,7 +79,7 @@ var (
 
 	costDesc = prometheus.NewDesc(
 		"tokensight_estimated_cost_usd_total",
-		"Estimated value in USD at standard pay-as-you-go API rates. NOT a bill: a Pro or Max subscription is a flat fee, not per-token billing. Excludes models with no rate in internal/pricing; see tokensight_unpriced_turns_total.",
+		"Estimated value in USD at pay-as-you-go API rates. NOT a bill: a Pro or Max subscription is a flat fee, not per-token billing. Excludes models with no rate in internal/pricing; see tokensight_unpriced_turns_total.",
 		[]string{"tool", "model", "project"}, nil)
 
 	sessionDurationDesc = prometheus.NewDesc(
@@ -154,6 +154,11 @@ type Options struct {
 	// which is normal and not worth a metric that flaps. Default 5 minutes.
 	TruncatedAfter time.Duration
 
+	// Timeout bounds the database work for one scrape. A scrape blocked behind
+	// a long write should fail and show up as up=0, not pile up connections
+	// against a pool that holds exactly one. Default 10 seconds.
+	Timeout time.Duration
+
 	// Budget is the spending guardrail behind
 	// tokensight_budget_utilization_ratio. The zero value means no budget is
 	// configured, in which case neither budget series is exported and the
@@ -164,11 +169,6 @@ type Options struct {
 	// underneath a running exporter would show up as a ratio that jumped with
 	// no change in spend.
 	Budget budget.Budget
-
-	// Timeout bounds the database work for one scrape. A scrape blocked behind
-	// a long write should fail and show up as up=0, not pile up connections
-	// against a pool that holds exactly one. Default 10 seconds.
-	Timeout time.Duration
 
 	// Now overrides the clock, for tests.
 	Now func() time.Time

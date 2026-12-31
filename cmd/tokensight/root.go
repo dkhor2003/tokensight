@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 
+	"github.com/dkhor2003/tokensight/internal/budget"
 	"github.com/dkhor2003/tokensight/internal/config"
 	"github.com/dkhor2003/tokensight/internal/store"
 
@@ -93,11 +94,11 @@ func openStore(cmd *cobra.Command) (*config.Config, *store.Store, error) {
 	// Named individually so the message points at the flag to fix. The env
 	// vars are validated in config.Load, which has the same reason to refuse:
 	// a budget that will not work must not look like a budget that is off.
-	if cfg.Budget.DailyUSD < 0 {
-		return nil, nil, fmt.Errorf("--daily-budget must not be negative")
+	if err := budget.CheckUSD(cfg.Budget.DailyUSD); err != nil {
+		return nil, nil, fmt.Errorf("--daily-budget: %w", err)
 	}
-	if cfg.Budget.WeeklyUSD < 0 {
-		return nil, nil, fmt.Errorf("--weekly-budget must not be negative")
+	if err := budget.CheckUSD(cfg.Budget.WeeklyUSD); err != nil {
+		return nil, nil, fmt.Errorf("--weekly-budget: %w", err)
 	}
 
 	st, err := store.Open(cfg.DBPath)

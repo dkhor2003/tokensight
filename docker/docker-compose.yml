@@ -5,11 +5,11 @@
 #   open http://localhost:3000    # dashboard
 #   open http://localhost:9093    # firing budget alerts
 #
-# Both services publish on 127.0.0.1 only. This tool's whole claim is that
+# All three services publish on 127.0.0.1 only. This tool's whole claim is that
 # nothing leaves your machine, and a bare "3000:3000" would bind 0.0.0.0 and
 # hand your spend history to anyone on the same coffee-shop wifi — which
 # matters more than usual here, because Grafana is configured for anonymous
-# read access below.
+# read access below, and Alertmanager has no auth at all.
 
 name: tokensight
 
@@ -55,7 +55,7 @@ services:
   alertmanager:
     # Pinned for the same reason as the others: "docker compose up gives you a
     # working budget alert" is a claim with a shelf life otherwise.
-    image: prom/alertmanager:v0.27.0
+    image: prom/alertmanager:v0.28.1
     container_name: tokensight-alertmanager
     restart: unless-stopped
     ports:

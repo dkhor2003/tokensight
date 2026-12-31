@@ -499,7 +499,7 @@
       "type": "stat",
       "id": 1,
       "title": "Estimated usage value at API rates",
-      "description": "NOT A BILL. This is what this usage WOULD have cost at standard pay-as-you-go API rates. Claude Code via a Pro or Max subscription is a flat fee with usage limits \u2014 you are not charged per token, so read this as the value the subscription covered. Fast mode and inference_geo:\"us\" cost more and appear nowhere in the logs \u2014 hence \"estimated\". Should match `tokensight report`.",
+      "description": "NOT A BILL. This is what this usage WOULD have cost at pay-as-you-go API rates. Claude Code via a Pro or Max subscription is a flat fee with usage limits \u2014 you are not charged per token, so read this as the value the subscription covered. Fast mode and US-only inference are priced when the logs record them. Should match `tokensight report`.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"
@@ -699,8 +699,8 @@
     {
       "type": "stat",
       "id": 4,
-      "title": "Unpriced requests",
-      "description": "Requests whose model ID has no rate in internal/pricing/. ANY value above zero means the spend figure to the left is an undercount \u2014 add the model to the pricing table and the fix is retroactive, since cost is never stored.",
+      "title": "Unpriced requests (all projects)",
+      "description": "Requests whose model ID has no rate in internal/pricing/. ANY value above zero means the spend figure to the left is an undercount \u2014 add the model to the pricing table and the fix is retroactive, since cost is never stored. Reads \"exporter down\" rather than 0 when Prometheus cannot reach `tokensight watch`. The metric has no project label, so the Project picker does not apply.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"
@@ -718,7 +718,7 @@
             "type": "prometheus",
             "uid": "tokensight-prometheus"
           },
-          "expr": "sum(tokensight_unpriced_turns_total{tool=~\"$tool\"}) or vector(0)",
+          "expr": "sum(tokensight_unpriced_turns_total{tool=~\"$tool\"}) or (max(up{job=\"tokensight\"}) - 1)",
           "legendFormat": "__auto",
           "instant": true,
           "range": false,
@@ -729,8 +729,19 @@
         "defaults": {
           "unit": "short",
           "decimals": 0,
-          "mappings": [],
-          "noValue": "0",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "-1": {
+                  "text": "exporter down",
+                  "color": "orange",
+                  "index": 0
+                }
+              }
+            }
+          ],
+          "noValue": "no data",
           "color": {
             "mode": "thresholds"
           },
@@ -1080,8 +1091,8 @@
     {
       "type": "bargauge",
       "id": 9,
-      "title": "Agent tool calls",
-      "description": "What the agent actually invoked (Bash, Edit, Read). Counted once per log record, since unlike usage these really are distinct invocations. Answers \"what is driving my spend\" when raw token counts cannot.",
+      "title": "Agent tool calls (all projects)",
+      "description": "What the agent actually invoked (Bash, Edit, Read). Counted once per log record, since unlike usage these really are distinct invocations. Answers \"what is driving my spend\" when raw token counts cannot. The metric has no project label, so the Project picker does not apply.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"
@@ -1111,7 +1122,7 @@
           "unit": "short",
           "decimals": 0,
           "mappings": [],
-          "noValue": "0",
+          "noValue": "no data",
           "color": {
             "mode": "continuous-BlPu"
           },
@@ -1388,8 +1399,8 @@
     {
       "type": "bargauge",
       "id": 12,
-      "title": "Tokens per request",
-      "description": "Per API request, not per log record. A long agent session with a large cached prefix routinely sits in the 100k-500k range.",
+      "title": "Tokens per request (all projects)",
+      "description": "Per API request, not per log record. A long agent session with a large cached prefix routinely sits in the 100k-500k range. The metric has no project label, so the Project picker does not apply.",
       "datasource": {
         "type": "prometheus",
         "uid": "tokensight-prometheus"
@@ -2032,16 +2043,20 @@
           "unit": "short",
           "decimals": 0,
           "mappings": [],
-          "noValue": "0",
+          "noValue": "no data",
           "color": {
-            "mode": "continuous-BlPu"
+            "mode": "thresholds"
           },
           "thresholds": {
             "mode": "absolute",
             "steps": [
               {
-                "color": "text",
+                "color": "green",
                 "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
               }
             ]
           }
@@ -2074,7 +2089,7 @@
       }
     },
     {
-      "type": "timeseries",
+      "type": "state-timeline",
       "id": 19,
       "title": "Exporter reachable",
       "description": "1 when Prometheus can scrape :9477. Drops to 0 if `tokensight watch` is not running on the host, or if a scrape failed \u2014 the collector answers 500 rather than publishing a partial scrape, because a wrong total is worse than a visibly absent one.",
@@ -2104,69 +2119,67 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "decimals": 0,
-          "mappings": [],
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "down",
+                  "color": "red",
+                  "index": 0
+                },
+                "1": {
+                  "text": "up",
+                  "color": "green",
+                  "index": 1
+                }
+              }
+            }
+          ],
           "color": {
-            "mode": "palette-classic"
+            "mode": "thresholds"
           },
           "thresholds": {
             "mode": "absolute",
             "steps": [
               {
-                "color": "text",
+                "color": "red",
                 "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
               }
             ]
           },
-          "min": 0,
-          "max": 1,
+          "noValue": "no data",
           "custom": {
-            "drawStyle": "line",
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "fillOpacity": 20,
-            "gradientMode": "opacity",
+            "lineWidth": 0,
+            "fillOpacity": 80,
             "spanNulls": false,
-            "showPoints": "never",
-            "pointSize": 5,
-            "barAlignment": 0,
-            "axisPlacement": "auto",
-            "axisLabel": "",
-            "axisColorMode": "text",
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            },
+            "insertNulls": false,
             "hideFrom": {
               "legend": false,
               "tooltip": false,
               "viz": false
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            },
-            "insertNulls": false
+            }
           }
         },
         "overrides": []
       },
       "options": {
+        "mergeValues": true,
+        "showValue": "auto",
+        "alignValue": "left",
+        "rowHeight": 0.6,
         "legend": {
           "displayMode": "list",
           "placement": "bottom",
-          "showLegend": true,
-          "calcs": []
+          "showLegend": false
         },
         "tooltip": {
-          "mode": "multi",
-          "sort": "desc",
-          "hideZeros": false
+          "mode": "single",
+          "sort": "none"
         }
       }
     },

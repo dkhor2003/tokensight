@@ -33,8 +33,8 @@ type Parser interface {
 	// is recomputed from stored tokens), but a PARSER fix is not: without a
 	// version, upgrading tokensight would leave every previously-read file
 	// marked done and silently keep the old, wrong rows forever. Bumping this
-	// makes the next scan re-read those files, where the UUID and request-ID
-	// primary keys make the correction idempotent.
+	// makes the next scan re-read those files and overwrite their rows (see
+	// store.Batch.Overwrite). Rows whose log file is gone keep their old values.
 	Version() int
 
 	// ParseFile reads one log file to EOF.
@@ -90,11 +90,10 @@ func (r *Result) skip(reason string) {
 	r.Skipped[reason]++
 }
 
-// Merge folds another result into r, for accumulating across files.
-func (r *Result) Merge(o Result) {
-	r.Turns = append(r.Turns, o.Turns...)
-	r.Usage = append(r.Usage, o.Usage...)
-	r.ToolCalls = append(r.ToolCalls, o.ToolCalls...)
+// MergeCounts folds another result's counters into r, for accumulating across
+// files. Rows are left out: a scan commits them per file, and keeping them would
+// hold the whole log tree in memory.
+func (r *Result) MergeCounts(o Result) {
 	r.Ignored += o.Ignored
 	r.PartialTail = r.PartialTail || o.PartialTail
 	for reason, n := range o.Skipped {

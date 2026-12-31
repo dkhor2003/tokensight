@@ -1,0 +1,25 @@
+# Alertmanager datasource.
+#
+# Makes Grafana's Alerting page show what tokensight is actually firing,
+# instead of an empty list next to a dashboard that is over budget. Grafana's
+# own unified alerting is left alone: the rules live in docker/rules.yml so
+# that Prometheus, the Alertmanager UI and Grafana all read one definition.
+#
+# Like the Prometheus datasource, the uid is pinned so it is stable across
+# machines.
+
+apiVersion: 1
+
+datasources:
+  - name: Alertmanager
+    uid: tokensight-alertmanager
+    type: alertmanager
+    access: proxy
+    url: http://alertmanager:9093
+    editable: false
+    jsonData:
+      # Prometheus-flavoured Alertmanager, not Grafana's built-in one.
+      implementation: prometheus
+      # Lets the Alerting page match firing alerts back to the rules that
+      # produced them.
+      handleGrafanaManagedAlerts: false

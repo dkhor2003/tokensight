@@ -9,6 +9,10 @@
 # Docker Engine for Linux it does not exist, which is why the compose file adds
 # an extra_hosts entry mapping it to host-gateway. Harmless under Desktop,
 # required everywhere else.
+#
+# `tokensight watch` listens on 127.0.0.1 by default, which Docker Desktop can
+# reach but plain Docker Engine cannot. There, listen on the bridge address:
+#   tokensight watch --listen 172.17.0.1:9477
 
 global:
   # Matches the 15s default of `tokensight watch --interval`. Scraping faster

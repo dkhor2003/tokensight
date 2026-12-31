@@ -35,7 +35,7 @@ groups:
           description: >-
             Estimated spend since local midnight is
             {{ $value | humanizePercentage }} of the ${{ with query "tokensight_budget_usd{period='daily'}" }}{{ . | first | value | printf "%.2f" }}{{ end }}
-            daily budget. This is an estimate at standard API rates, and it
+            daily budget. This is an estimate at API rates, and it
             undercounts while tokensight_unpriced_turns_total is nonzero.
 
       - alert: TokensightDailyBudgetExceeded
@@ -117,3 +117,19 @@ groups:
             internal/pricing has no rate for at least one model in use, so
             estimated cost — and therefore every budget ratio — is low by an
             unknown amount. `tokensight report` names the models.
+
+      - alert: TokensightLogLinesSkipped
+        # A parser broken by an upstream log-format change shows up here first.
+        # `truncated` is left out: a crashed session causes it, and nothing needs
+        # fixing. 30m rides out the drop when a fixed parser re-reads a file,
+        # which increase() mistakes for a counter reset.
+        expr: increase(tokensight_log_lines_skipped_total{reason!="truncated"}[1h]) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "tokensight skipped {{ $labels.tool }} log lines ({{ $labels.reason }})"
+          description: >-
+            Lines in the {{ $labels.tool }} logs could not be parsed. This usually
+            means the tool changed its log format and the parser needs updating,
+            which on a cost dashboard looks exactly like spending less.

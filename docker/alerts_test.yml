@@ -35,7 +35,7 @@ tests:
               period: daily
             exp_annotations:
               summary: "Daily spend at 85% of budget"
-              description: "Estimated spend since local midnight is 85% of the $20.00 daily budget. This is an estimate at standard API rates, and it undercounts while tokensight_unpriced_turns_total is nonzero."
+              description: "Estimated spend since local midnight is 85% of the $20.00 daily budget. This is an estimate at API rates, and it undercounts while tokensight_unpriced_turns_total is nonzero."
       - eval_time: 10m
         alertname: TokensightDailyBudgetExceeded
         exp_alerts: []
@@ -187,3 +187,25 @@ tests:
             exp_annotations:
               summary: "3 API requests have no price"
               description: "internal/pricing has no rate for at least one model in use, so estimated cost — and therefore every budget ratio — is low by an unknown amount. `tokensight report` names the models."
+
+  # Lines that keep failing to parse fire; truncated ones never do.
+  - interval: 1m
+    input_series:
+      - series: 'tokensight_log_lines_skipped_total{tool="claude-code",reason="malformed"}'
+        values: "0+1x90"
+      - series: 'tokensight_log_lines_skipped_total{tool="claude-code",reason="truncated"}'
+        values: "0+1x90"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: TokensightLogLinesSkipped
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: TokensightLogLinesSkipped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              tool: claude-code
+              reason: malformed
+            exp_annotations:
+              summary: "tokensight skipped claude-code log lines (malformed)"
+              description: "Lines in the claude-code logs could not be parsed. This usually means the tool changed its log format and the parser needs updating, which on a cost dashboard looks exactly like spending less."

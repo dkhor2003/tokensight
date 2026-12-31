@@ -1,7 +1,7 @@
 -- tokensight schema — v1
 --
--- No migration framework. Schema changes are additive ALTER TABLE statements
--- appended to this file under a new version comment.
+-- This is the frozen v2 base. Later changes are appended to the migrations list
+-- in migrate.go, which runs each one once.
 --
 -- The central design constraint: a log record and a billable API request are
 -- DIFFERENT GRAINS. Claude Code writes one record per content block and
@@ -81,10 +81,10 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_turn ON tool_calls (turn_uuid);
 --
 -- UPSERT semantics are REPLACE, not accumulate: re-parsing a file re-observes
 -- the same bad lines, so adding would inflate the skip counter on every pass.
--- The consequence is that the counter is not strictly monotonic — deleting or
--- rotating away a log file lowers the sum, which Prometheus reads as a counter
--- reset. That is the same shape as a process restart, which every counter here
--- already survives, and it is the cheaper trade against double-counting.
+-- The consequence is that the counter is not strictly monotonic — a re-read by a
+-- fixed parser can lower the sum, which Prometheus reads as a counter reset. That
+-- is the cheaper trade against double-counting. Rows outlive their log files:
+-- nothing here deletes them.
 --
 -- `path` is a column and never a metric label: it is high-cardinality and
 -- leaks the user's filesystem layout.
@@ -116,12 +116,5 @@ CREATE TABLE IF NOT EXISTS parse_state (
     last_ok INTEGER NOT NULL
 );
 
--- tokensight schema — v3
---
--- Budget periods. tokensight_budget_utilization_ratio asks "what was spent
--- since local midnight", which filters request_usage on `ts` and nothing else.
--- idx_usage_tool_project_ts cannot serve that — ts is its third column — so
--- without this index the budget query degrades to a full scan of the table
--- that grows fastest, on every scrape, forever. With it, a scrape reads only
--- the current week's rows no matter how much history is stored.
-CREATE INDEX IF NOT EXISTS idx_usage_ts ON request_usage (ts);
+-- Everything after v2 is in migrate.go: this file runs on every open, and ALTER
+-- TABLE cannot run twice.

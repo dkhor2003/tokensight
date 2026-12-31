@@ -14,6 +14,7 @@
 package budget
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -118,7 +119,7 @@ type Status struct {
 	Start    time.Time
 	LimitUSD float64
 
-	// SpentUSD is an estimate at standard API rates, and EXCLUDES requests
+	// SpentUSD is an estimate at published API rates, and EXCLUDES requests
 	// whose model has no rate in internal/pricing. A nonzero
 	// UnpricedRequests means the ratio below is low — which is why the
 	// dashboard carries tokensight_unpriced_turns_total next to the gauge
@@ -155,11 +156,20 @@ func ParseUSD(s string) (float64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("parse %q as a USD amount: %w", s, err)
 	}
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, fmt.Errorf("parse %q as a USD amount: not a finite number", s)
-	}
-	if v < 0 {
-		return 0, fmt.Errorf("parse %q as a USD amount: must not be negative", s)
+	if err := CheckUSD(v); err != nil {
+		return 0, fmt.Errorf("parse %q as a USD amount: %w", s, err)
 	}
 	return v, nil
+}
+
+// CheckUSD rejects amounts that would silently disarm the budget. Flags need it
+// too: they are parsed by the flag library, which accepts "NaN".
+func CheckUSD(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return errors.New("not a finite number")
+	}
+	if v < 0 {
+		return errors.New("must not be negative")
+	}
+	return nil
 }

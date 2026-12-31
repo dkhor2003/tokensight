@@ -2,7 +2,7 @@ package pricing
 
 // Static rate table, USD per million tokens.
 //
-// Verified 2026-09-11 against the first-party Claude API pricing page
+// Verified 2026-12-30 against the first-party Claude API pricing page
 // (platform.claude.com/docs/en/about-claude/pricing). THIS GOES STALE. It is
 // the first thing to check when a cost number in a bug report looks wrong —
 // the token counts beside it come from the log and are not in question, but
@@ -20,18 +20,17 @@ package pricing
 // a rate from memory for a model whose published price is gone is exactly the
 // failure this table's provenance comment exists to prevent.
 //
-// Every cost computed from this table is a STANDARD-RATE estimate. Three
-// published modifiers change the real bill and appear nowhere in a JSONL
-// usage object, so none of them can be applied here:
+// The Fast and LongPrompt surcharges scale every category by the same factor,
+// which is how the page prices them (cache multipliers apply on top). Opus 4.8's
+// fast rate is no longer listed; it is kept from the 2026-09-11 check.
 //
-//   - Fast mode bills Opus 5 and Opus 4.8 at $10/$50 rather than $5/$25.
-//   - inference_geo "us" applies a 1.1x multiplier to every token category.
-//   - The Batch API halves input and output (not reachable from these tools,
-//     but it is the third modifier and worth naming).
-//
-// This is what the "estimated_" in tokensight_estimated_cost_usd_total is
-// carrying, and why the report says "estimated" rather than "spend".
+// Not applied, because the logs do not show it: the Batch API's 50% discount
+// (not reachable from these tools). Usage stored before tokensight recorded
+// speed and region is priced at the standard rate.
 var table = map[string]Rate{
+	"claude-fable-5-2":  {Input: 8, Output: 40, CacheRead: 0.20, CacheWrite5m: 10, CacheWrite1h: 16, Fast: 2},
+	"claude-mythos-5-2": {Input: 8, Output: 40, CacheRead: 0.20, CacheWrite5m: 10, CacheWrite1h: 16, Fast: 2},
+
 	// Fable / Mythos 5.1 — cache reads bill at 0.025x base input, not the
 	// 0.1x every other model uses. See the Rate doc comment.
 	"claude-fable-5-1":  {Input: 10, Output: 50, CacheRead: 0.25, CacheWrite5m: 12.50, CacheWrite1h: 20},
@@ -42,9 +41,13 @@ var table = map[string]Rate{
 	"claude-fable-5":  {Input: 10, Output: 50, CacheRead: 1.00, CacheWrite5m: 12.50, CacheWrite1h: 20},
 	"claude-mythos-5": {Input: 10, Output: 50, CacheRead: 1.00, CacheWrite5m: 12.50, CacheWrite1h: 20},
 
+	// Opus 5.5 and 5.6 read cache at 0.05x base input.
+	"claude-opus-5-6": {Input: 4, Output: 20, CacheRead: 0.20, CacheWrite5m: 5, CacheWrite1h: 8, Fast: 2},
+	"claude-opus-5-5": {Input: 4, Output: 20, CacheRead: 0.20, CacheWrite5m: 5, CacheWrite1h: 8, Fast: 2},
+
 	// Opus 4.5 through 5.
-	"claude-opus-5":   {Input: 5, Output: 25, CacheRead: 0.50, CacheWrite5m: 6.25, CacheWrite1h: 10},
-	"claude-opus-4-8": {Input: 5, Output: 25, CacheRead: 0.50, CacheWrite5m: 6.25, CacheWrite1h: 10},
+	"claude-opus-5":   {Input: 5, Output: 25, CacheRead: 0.50, CacheWrite5m: 6.25, CacheWrite1h: 10, Fast: 2},
+	"claude-opus-4-8": {Input: 5, Output: 25, CacheRead: 0.50, CacheWrite5m: 6.25, CacheWrite1h: 10, Fast: 2},
 	"claude-opus-4-7": {Input: 5, Output: 25, CacheRead: 0.50, CacheWrite5m: 6.25, CacheWrite1h: 10},
 	"claude-opus-4-6": {Input: 5, Output: 25, CacheRead: 0.50, CacheWrite5m: 6.25, CacheWrite1h: 10},
 	"claude-opus-4-5": {Input: 5, Output: 25, CacheRead: 0.50, CacheWrite5m: 6.25, CacheWrite1h: 10},
@@ -56,6 +59,10 @@ var table = map[string]Rate{
 	"claude-opus-4-0": {Input: 15, Output: 75, CacheRead: 1.50, CacheWrite5m: 18.75, CacheWrite1h: 30},
 	"claude-opus-4":   {Input: 15, Output: 75, CacheRead: 1.50, CacheWrite5m: 18.75, CacheWrite1h: 30},
 
+	// Sonnet 5.5 and 5.6 keep Sonnet 5's price but halve the cache read.
+	"claude-sonnet-5-6": {Input: 2, Output: 10, CacheRead: 0.10, CacheWrite5m: 2.50, CacheWrite1h: 4},
+	"claude-sonnet-5-5": {Input: 2, Output: 10, CacheRead: 0.10, CacheWrite5m: 2.50, CacheWrite1h: 4},
+
 	// Sonnet 5 undercuts every earlier Sonnet.
 	"claude-sonnet-5": {Input: 2, Output: 10, CacheRead: 0.20, CacheWrite5m: 2.50, CacheWrite1h: 4},
 
@@ -63,6 +70,9 @@ var table = map[string]Rate{
 	"claude-sonnet-4-5": {Input: 3, Output: 15, CacheRead: 0.30, CacheWrite5m: 3.75, CacheWrite1h: 6},
 	"claude-sonnet-4-0": {Input: 3, Output: 15, CacheRead: 0.30, CacheWrite5m: 3.75, CacheWrite1h: 6},
 	"claude-sonnet-4":   {Input: 3, Output: 15, CacheRead: 0.30, CacheWrite5m: 3.75, CacheWrite1h: 6},
+
+	// Haiku 5.5 is the one model priced by prompt length.
+	"claude-haiku-5-5": {Input: 0.10, Output: 0.50, CacheRead: 0.01, CacheWrite5m: 0.125, CacheWrite1h: 0.20, LongPrompt: 5},
 
 	"claude-haiku-4-5": {Input: 1, Output: 5, CacheRead: 0.10, CacheWrite5m: 1.25, CacheWrite1h: 2},
 	"claude-3-5-haiku": {Input: 0.80, Output: 4, CacheRead: 0.08, CacheWrite5m: 1.00, CacheWrite1h: 1.60},

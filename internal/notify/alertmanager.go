@@ -129,7 +129,7 @@ func (c *Client) Alerts(ctx context.Context) ([]Alert, error) {
 	if err != nil {
 		return nil, fmt.Errorf("query alertmanager: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		// Bounded read: an error body is for a human, and an unbounded one

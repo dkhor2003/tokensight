@@ -64,7 +64,7 @@ func newWatchCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&listen, "listen", watch.DefaultListen,
-		"address for the metrics server (docker/prometheus.yml scrapes port 9477)")
+		"address for the metrics server; on Linux with plain Docker Engine use\n172.17.0.1:9477 so the Prometheus container can reach it")
 	cmd.Flags().DurationVar(&interval, "interval", 15*time.Second,
 		"how often to re-scan the log directories")
 	cmd.Flags().DurationVar(&activeWindow, "active-window", 15*time.Minute,
