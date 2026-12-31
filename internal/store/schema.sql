@@ -81,10 +81,10 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_turn ON tool_calls (turn_uuid);
 --
 -- UPSERT semantics are REPLACE, not accumulate: re-parsing a file re-observes
 -- the same bad lines, so adding would inflate the skip counter on every pass.
--- The consequence is that the counter is not strictly monotonic — deleting or
--- rotating away a log file lowers the sum, which Prometheus reads as a counter
--- reset. That is the same shape as a process restart, which every counter here
--- already survives, and it is the cheaper trade against double-counting.
+-- The consequence is that the counter is not strictly monotonic — a re-read by a
+-- fixed parser can lower the sum, which Prometheus reads as a counter reset. That
+-- is the cheaper trade against double-counting. Rows outlive their log files:
+-- nothing here deletes them.
 --
 -- `path` is a column and never a metric label: it is high-cardinality and
 -- leaks the user's filesystem layout.

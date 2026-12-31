@@ -132,19 +132,28 @@ groups:
             Cost and token metrics are still being served, and they are stale.
 
       - alert: TokensightUnpricedModel
-        # New requests on a model with no rate in internal/pricing. Every one
-        # of them is spend that estimated_cost_usd_total — and therefore the
-        # budget ratio — is silently leaving out.
-        expr: increase(tokensight_unpriced_turns_total[6h]) > 0
+        # New requests with no rate in internal/pricing. Every one of them is
+        # spend that estimated_cost_usd_total — and therefore the budget ratio —
+        # is silently leaving out.
+        #
+        # The second half catches a model's FIRST requests: its series appears
+        # already nonzero, and increase() cannot see a jump from nothing. The 7d
+        # look-back keeps a laptop that was off overnight from re-alerting on
+        # models it already knew about.
+        expr: |
+          increase(tokensight_unpriced_turns_total[6h]) > 0
+          or
+          tokensight_unpriced_turns_total
+            unless last_over_time(tokensight_unpriced_turns_total[7d] offset 6h)
         for: 15m
         labels:
           severity: warning
         annotations:
           summary: "tokensight has no price for model {{ $labels.model }}"
           description: >-
-            {{ $value | printf "%.0f" }} requests on {{ $labels.model }} in the last
-            6h have no rate in internal/pricing, so cost and budget figures are
-            undercounting. Add the model to internal/pricing/table.go; cost is
+            About {{ $value | printf "%.0f" }} recent requests on {{ $labels.model }}
+            have no rate in internal/pricing, so cost and budget figures are
+            undercounting. Add the rate to internal/pricing/table.go; cost is
             recomputed on every scrape, so the fix is retroactive with no backfill.
 
       - alert: TokensightLogLinesSkipped
@@ -152,8 +161,8 @@ groups:
         # as lines that suddenly stop matching.
         #
         # Caveat worth knowing before trusting this one: the skip counters are
-        # REPLACE-per-file rather than accumulated, so deleting or rotating away
-        # a log file lowers the total and increase() reads that as a counter
+        # REPLACE-per-file rather than accumulated, so re-reading a file with a
+        # fixed parser lowers the total and increase() reads that as a counter
         # reset. It can therefore report a spurious jump. The 30m `for` is
         # there to ride out that case rather than to add urgency.
         expr: increase(tokensight_log_lines_skipped_total{reason!="truncated"}[1h]) > 0

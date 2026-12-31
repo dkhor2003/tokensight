@@ -17,10 +17,11 @@ import (
 	"github.com/dkhor2003/tokensight/internal/store"
 )
 
-// DefaultListen is the address Prometheus is configured to scrape in
-// docker/prometheus.yml (as host.docker.internal:9477). Changing it means
-// changing that file too.
-const DefaultListen = ":9477"
+// DefaultListen is loopback only: /metrics has no auth and names your projects
+// and spend. Docker Desktop still reaches it as host.docker.internal:9477, the
+// target in docker/prometheus.yml. Plain Docker Engine on Linux does not, and
+// needs --listen on the bridge address (see docker/prometheus.yml).
+const DefaultListen = "127.0.0.1:9477"
 
 // Options configures a watch run.
 type Options struct {
