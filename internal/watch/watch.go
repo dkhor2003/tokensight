@@ -131,7 +131,10 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opts Options)
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		fmt.Fprintf(opts.Out, "warning: metrics server shutdown: %v\n", err)
 	}
-	<-errCh
+	// Nil when loop already took the error: the channel is closed by then.
+	if err := <-errCh; runErr == nil {
+		runErr = err
+	}
 
 	return runErr
 }
