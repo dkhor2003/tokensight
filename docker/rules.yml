@@ -1,22 +1,21 @@
-# Recording and alerting rules.
+# Recording rules.
 #
 # CLAUDE.md draws the line: burn rate and cache hit ratio are PromQL, not
 # metrics, so they do not get collectors. They DO get recording rules, because
 # each is read by more than one panel, and computing the same expression twice
 # in two places is how two panels end up disagreeing.
 #
-# Both recording rules only have data from the moment Prometheus starts
-# evaluating them. That is inherent: the counters they read are all-time totals
-# recomputed from SQLite, but Prometheus only holds the samples it actually
-# scraped. The dashboard keeps these on a row labelled as such, separate from
-# the all-time totals read straight off the counter.
+# The budget alerts in alerts.yml are NOT built on these. They read
+# tokensight_budget_utilization_ratio straight from the exporter, which knows
+# where the calendar period started and what the budget is; rebuilding that
+# from a rate() here would be a second definition of "over budget", free to
+# drift from the gauge on the dashboard.
 #
-# The budget alerts further down are the case where that limitation would have
-# been fatal, and the reason tokensight_budget_utilization_ratio is a collector
-# metric instead of a rule: a rolling increase() over the cost counter would
-# reset to zero every time this stack restarts, and cannot express "since local
-# midnight" at all. The exporter computes the ratio from SQLite, so the gauge
-# and the alert below read one number rather than two approximations of it.
+# Both rules only have data from the moment Prometheus starts evaluating them.
+# That is inherent: the counters they read are all-time totals recomputed from
+# SQLite, but Prometheus only holds the samples it actually scraped. The
+# dashboard keeps these on a row labelled as such, separate from the all-time
+# totals read straight off the counter.
 
 groups:
   - name: tokensight
@@ -41,138 +40,3 @@ groups:
             sum by (tool, project) (rate(tokensight_tokens_total{type=~"cache_read|cache_write"}[1h])),
             1e-9
           )
-
-  # Alerting rules.
-  #
-  # Every alert here reads a metric the exporter computes from SQLite, never a
-  # rate() over a counter. That is deliberate: rate(estimated_cost_usd_total)
-  # answers "how fast am I spending", which is a different question from "have
-  # I spent my budget", and the second one is the one a budget is about.
-  - name: tokensight-budget
-    interval: 30s
-    rules:
-      - alert: TokensightBudgetWarning
-        # `and` rather than a bare >= 0.8, so this clears the moment the
-        # Exceeded alert below takes over. The inhibit rule in
-        # docker/alertmanager.yml covers the same overlap at notification time;
-        # doing it here too keeps the Prometheus alerts page readable.
-        expr: |
-          tokensight_budget_utilization_ratio >= 0.8
-          and
-          tokensight_budget_utilization_ratio < 1
-        # 5m, because 80% of a budget is not urgent and a gauge that grazes the
-        # threshold on one scrape should not notify.
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "{{ $labels.period }} tokensight budget {{ $value | humanizePercentage }} used"
-          description: >-
-            Estimated {{ $labels.period }} spend is {{ $value | humanizePercentage }}
-            of the configured budget. This is a standard-rate estimate from
-            internal/pricing, not a bill, and it undercounts if
-            tokensight_unpriced_turns_total is nonzero.
-
-      - alert: TokensightBudgetExceeded
-        expr: tokensight_budget_utilization_ratio >= 1
-        # 2m rather than 5m: the fact is already true, and the only thing a
-        # longer wait buys is riding out a scrape blip or a `watch` restart.
-        for: 2m
-        labels:
-          severity: critical
-        annotations:
-          summary: "{{ $labels.period }} tokensight budget exceeded ({{ $value | humanizePercentage }})"
-          description: >-
-            Estimated {{ $labels.period }} spend has passed the configured budget
-            at {{ $value | humanizePercentage }}. The ratio resets when the period
-            does — at local midnight for daily, Monday for weekly.
-
-  # Exporter health.
-  #
-  # These exist because a broken parser and a quiet week look identical on a
-  # cost dashboard, and a budget alert that never fires is indistinguishable
-  # from being under budget. Without them the budget rules above are only
-  # trustworthy while everything else is working.
-  - name: tokensight-health
-    interval: 30s
-    rules:
-      - alert: TokensightExporterDown
-        expr: up{job="tokensight"} == 0
-        # 5m absorbs a `tokensight watch` restart, which is a normal thing to
-        # do and not worth a notification.
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: "tokensight exporter is unreachable"
-          description: >-
-            Prometheus cannot scrape host.docker.internal:9477. `tokensight watch`
-            runs on the HOST, not in a container — check that it is still running.
-            While this fires, every other tokensight metric is frozen at its last
-            scraped value and the budget alerts cannot fire.
-
-      - alert: TokensightParseStale
-        # The exporter is up and answering, but no pass over the log directory
-        # has completed in 10 minutes — which, at a 15s scan interval, means
-        # passes are failing rather than idling. An idle user does not trip
-        # this: the timestamp tracks the pass, not whether it found new files.
-        #
-        # Goes away on its own if `watch` stops entirely, because the series
-        # then goes stale and this expression has no data. That case is
-        # TokensightExporterDown's, above.
-        expr: time() - tokensight_last_successful_parse_timestamp_seconds > 600
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "tokensight has not parsed {{ $labels.tool }} logs in {{ $value | humanizeDuration }}"
-          description: >-
-            The exporter is reachable but its last error-free pass over the
-            {{ $labels.tool }} log directory was {{ $value | humanizeDuration }} ago.
-            Cost and token metrics are still being served, and they are stale.
-
-      - alert: TokensightUnpricedModel
-        # New requests with no rate in internal/pricing. Every one of them is
-        # spend that estimated_cost_usd_total — and therefore the budget ratio —
-        # is silently leaving out.
-        #
-        # The second half catches a model's FIRST requests: its series appears
-        # already nonzero, and increase() cannot see a jump from nothing. The 7d
-        # look-back keeps a laptop that was off overnight from re-alerting on
-        # models it already knew about.
-        expr: |
-          increase(tokensight_unpriced_turns_total[6h]) > 0
-          or
-          tokensight_unpriced_turns_total
-            unless last_over_time(tokensight_unpriced_turns_total[7d] offset 6h)
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "tokensight has no price for model {{ $labels.model }}"
-          description: >-
-            About {{ $value | printf "%.0f" }} recent requests on {{ $labels.model }}
-            have no rate in internal/pricing, so cost and budget figures are
-            undercounting. Add the rate to internal/pricing/table.go; cost is
-            recomputed on every scrape, so the fix is retroactive with no backfill.
-
-      - alert: TokensightLogLinesSkipped
-        # A parser broken by an upstream log-format change shows up here first,
-        # as lines that suddenly stop matching.
-        #
-        # Caveat worth knowing before trusting this one: the skip counters are
-        # REPLACE-per-file rather than accumulated, so re-reading a file with a
-        # fixed parser lowers the total and increase() reads that as a counter
-        # reset. It can therefore report a spurious jump. The 30m `for` is
-        # there to ride out that case rather than to add urgency.
-        expr: increase(tokensight_log_lines_skipped_total{reason!="truncated"}[1h]) > 0
-        for: 30m
-        labels:
-          severity: warning
-        annotations:
-          summary: "tokensight skipped {{ $labels.tool }} log lines ({{ $labels.reason }})"
-          description: >-
-            Lines in the {{ $labels.tool }} logs could not be parsed, reason
-            "{{ $labels.reason }}". A sustained nonzero rate usually means the
-            tool changed its log format and the parser needs updating — which on
-            a cost dashboard looks exactly like spending less.

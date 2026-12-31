@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dkhor2003/tokensight/internal/budget"
 	"github.com/dkhor2003/tokensight/internal/model"
 )
 
@@ -391,6 +392,44 @@ func (s *Store) ParseHealth(ctx context.Context, truncatedBefore time.Time) ([]P
 	err := s.View(ctx, func(snap *Snapshot) error {
 		var err error
 		out, err = snap.ParseHealth(ctx, truncatedBefore)
+		return err
+	})
+	return out, err
+}
+
+// BudgetStatus returns period-to-date spend against each configured limit.
+//
+// Only periods with a limit are returned, and an unconfigured budget does not
+// touch the database at all.
+//
+// Spend comes from UsageSince, and so from the same pricing path as the report
+// and the cost counter. One query per period: both are bounded range scans on
+// idx_usage_ts, and the shared snapshot and `now` keep the day a subset of the
+// week.
+func (s *Snapshot) BudgetStatus(ctx context.Context, b budget.Budget, now time.Time) ([]budget.Status, error) {
+	var out []budget.Status
+	for _, p := range budget.Periods() {
+		if !b.IsSet(p) {
+			continue
+		}
+		start := b.Start(p, now)
+		u, err := s.UsageSince(ctx, start)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, budget.Status{Period: p, Start: start, LimitUSD: b.Limit(p),
+			SpentUSD: u.CostUSD, UnpricedRequests: u.UnpricedRequests})
+	}
+	return out, nil
+}
+
+// BudgetStatus returns period-to-date spend against each configured limit,
+// read from a single consistent snapshot.
+func (s *Store) BudgetStatus(ctx context.Context, b budget.Budget, now time.Time) ([]budget.Status, error) {
+	var out []budget.Status
+	err := s.View(ctx, func(snap *Snapshot) error {
+		var err error
+		out, err = snap.BudgetStatus(ctx, b, now)
 		return err
 	})
 	return out, err

@@ -40,7 +40,7 @@ var migrations = []string{
 	// by roughly the size of request_usage, paid to keep a scrape proportional
 	// to the budget window instead of to all history.
 	//
-	// DROP first: development builds created a narrower idx_usage_ts.
+	// DROP first: earlier builds created a narrower idx_usage_ts.
 	`ALTER TABLE request_usage ADD COLUMN speed TEXT NOT NULL DEFAULT '';
 	ALTER TABLE request_usage ADD COLUMN inference_geo TEXT NOT NULL DEFAULT '';
 	DROP INDEX IF EXISTS idx_usage_ts;

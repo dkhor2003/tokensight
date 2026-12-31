@@ -183,77 +183,29 @@ func (c *Collector) collectToolCalls(ctx context.Context, snap *store.Snapshot, 
 	return nil
 }
 
-// collectBudget emits the budget utilization gauge, one series per configured
-// period.
+// collectBudget emits the budget gauges for every configured period.
 //
-// Computed here rather than as a PromQL recording rule over
-// estimated_cost_usd_total, even though that expression is shorter. Three
-// reasons, in order of how much they matter:
+// Emitted only for periods with a configured limit. The alternative — a ratio
+// of spend over a zero budget — is +Inf or NaN, which an alert rule reads as a
+// permanent breach and Prometheus may drop entirely; an absent series is the
+// honest statement that no guardrail was set. The dashboard panel renders that
+// absence as "no budget set" rather than as a gap.
 //
-//  1. The Grafana gauge and the Alertmanager rule must read the SAME number. A
-//     rule based on increase(...[24h]) is a rolling window, so it would
-//     disagree with any panel showing calendar-day spend — and two things that
-//     disagree about whether you are over budget are worth less than either
-//     alone.
-//  2. A calendar period is not expressible in PromQL. There is no "since local
-//     midnight" range selector, and Prometheus has no idea what timezone the
-//     user is in.
-//  3. Prometheus only holds samples it actually scraped, so a rolling-window
-//     rule reports a budget that resets to zero every time the stack restarts.
-//     SQLite holds the whole period regardless.
-//
-// Unpriced models are excluded, exactly as they are from
-// estimated_cost_usd_total, so a nonzero tokensight_unpriced_turns_total means
-// this ratio reads low too — which is why the dashboard shows them together.
+// This gauge is NOT monotonic, unlike the counters around it: it resets to
+// zero at every period boundary, which is the point — a fired budget alert
+// resolves itself at midnight instead of staying lit for a full day after one
+// expensive afternoon.
 func (c *Collector) collectBudget(ctx context.Context, snap *store.Snapshot, ch chan<- prometheus.Metric, now time.Time) error {
-	periods := []struct {
-		label  string
-		budget float64
-		since  time.Time
-	}{
-		{periodDaily, c.opts.Budget.DailyUSD, startOfDay(now, c.opts.Location)},
-		{periodWeekly, c.opts.Budget.WeeklyUSD, startOfWeek(now, c.opts.Location)},
+	rows, err := snap.BudgetStatus(ctx, c.opts.Budget, now)
+	if err != nil {
+		return err
 	}
-
-	for _, p := range periods {
-		if p.budget <= 0 {
-			// No budget, no series. See config.Budget for why this is not a
-			// zero.
-			continue
-		}
-
-		usage, err := snap.UsageSince(ctx, p.since)
-		if err != nil {
-			return err
-		}
-
-		ch <- prometheus.MustNewConstMetric(budgetDesc, prometheus.GaugeValue,
-			usage.CostUSD/p.budget, p.label)
+	for _, st := range rows {
+		period := string(st.Period)
+		ch <- prometheus.MustNewConstMetric(budgetRatioDesc, prometheus.GaugeValue, st.Ratio(), period)
+		ch <- prometheus.MustNewConstMetric(budgetUSDDesc, prometheus.GaugeValue, st.LimitUSD, period)
 	}
 	return nil
-}
-
-// startOfDay returns midnight at the start of t's day in loc.
-//
-// time.Date normalizes a midnight that does not exist — some zones skip it
-// entirely on a DST spring-forward — to the first valid instant instead of
-// failing, which is the behavior a budget window wants.
-func startOfDay(t time.Time, loc *time.Location) time.Time {
-	t = t.In(loc)
-	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
-}
-
-// startOfWeek returns midnight on the Monday of t's week in loc.
-//
-// Monday because ISO weeks start there and because a work budget spent over a
-// weekend belongs to the week that just ended, not the one starting. AddDate
-// goes back through time.Date, so a DST transition inside the week shifts the
-// wall clock rather than sliding the boundary by an hour.
-func startOfWeek(t time.Time, loc *time.Location) time.Time {
-	day := startOfDay(t, loc)
-	// time.Weekday is Sunday=0..Saturday=6; this remaps to Monday=0.
-	offset := (int(day.Weekday()) + 6) % 7
-	return day.AddDate(0, 0, -offset)
 }
 
 // skipReasons is the closed set of values for the `reason` label.
