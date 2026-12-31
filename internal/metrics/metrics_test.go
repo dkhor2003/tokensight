@@ -239,6 +239,14 @@ func TestCollectorIsStatelessAcrossScrapes(t *testing.T) {
 // seeded returns a collector over the fixture described at the top of the file.
 func seeded(t *testing.T) *Collector {
 	t.Helper()
+	return seededWith(t, Options{})
+}
+
+// seededWith is seeded with collector options, for the tests that need a
+// budget or a fixed timezone. The clock is always pinned to fixedNow: every
+// timestamp in the fixture is expressed relative to it.
+func seededWith(t *testing.T, opts Options) *Collector {
+	t.Helper()
 	ctx := context.Background()
 	st := openTestStore(t)
 
@@ -314,7 +322,8 @@ func seeded(t *testing.T) *Collector {
 		t.Fatalf("mark parse pass: %v", err)
 	}
 
-	return NewCollector(st, Options{Now: func() time.Time { return fixedNow }})
+	opts.Now = func() time.Time { return fixedNow }
+	return NewCollector(st, opts)
 }
 
 // gather collects a collector into a flat map keyed by the series' exposition

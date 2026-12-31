@@ -48,7 +48,7 @@ TokenSight is under active development. The table below reflects what works toda
 | Cost estimation from a static pricing table | ✅ Available |
 | `watch` — incremental scanning + `/metrics` endpoint | ✅ Available |
 | Pre-provisioned Grafana dashboard (Docker Compose) | ✅ Available |
-| Budget guardrails and Alertmanager rules | 🚧 Planned |
+| Budget guardrails and Alertmanager rules | ✅ Available |
 | Codex log parsing | 🚧 Planned |
 
 ---
@@ -115,6 +115,8 @@ TokenSight works with zero configuration. Every path below has a sensible defaul
 | `TOKENSIGHT_CLAUDE_CODE_LOG_DIR` | `~/.claude/projects` | Where Claude Code session logs are read from. |
 | `TOKENSIGHT_CODEX_LOG_DIR` | `~/.codex/sessions` | Where Codex session logs are read from _(parser not yet implemented)_. |
 | `TOKENSIGHT_DB` | `~/.local/share/tokensight/tokensight.db` | Where the SQLite database is stored. |
+| `TOKENSIGHT_BUDGET_DAILY_USD` | _unset_ | Daily spend budget in USD. Unset exports no budget metric. |
+| `TOKENSIGHT_BUDGET_WEEKLY_USD` | _unset_ | Weekly spend budget in USD. Unset exports no budget metric. |
 
 There is no `.env` file. Set these in your shell, or inline for a single command:
 
@@ -202,6 +204,9 @@ tokensight watch --listen 127.0.0.1:9500 --interval 5s
 
 # Treat a session as active if it logged anything in the last 30 minutes
 tokensight watch --active-window 30m
+
+# Set a budget, so the gauge and the alerts have a denominator
+tokensight watch --budget-daily 20 --budget-weekly 100
 ```
 
 Run `tokensight <command> --help` for the full flag list.
@@ -222,25 +227,74 @@ Then open **<http://localhost:3000>**. It lands directly on the dashboard, with 
 | Service | URL | Notes |
 | --- | --- | --- |
 | Grafana | <http://localhost:3000> | Anonymous read access. Sign in as `admin` / `admin` to edit. |
-| Prometheus | <http://localhost:9090> | Useful for checking the scrape target is `UP`. |
+| Prometheus | <http://localhost:9090> | Useful for checking the scrape target is `UP`, and for the Alerts tab. |
+| Alertmanager | <http://localhost:9093> | Firing budget and health alerts. Silence them here. |
 
-Both ports bind to `127.0.0.1` only, so nothing is reachable from your network.
+All three ports bind to `127.0.0.1` only, so nothing is reachable from your network.
 
 ```bash
 docker compose -f docker/docker-compose.yml down    # stop
 docker compose -f docker/docker-compose.yml down -v # stop and discard scraped history
 ```
 
-#### Reading the two halves of the dashboard
+#### Reading the rows of the dashboard
 
-The dashboard mixes two different time semantics, which the row headings spell out, because the counters and Prometheus disagree about how much history exists:
+The dashboard mixes three different time semantics, which the row headings spell out, because the counters and Prometheus disagree about how much history exists:
 
+- **Budget** reads the current calendar period — today, and this week — computed by the exporter from SQLite. It is blank unless you have [set a budget](#5-set-a-budget), and it ignores the time picker and the Tool/Project pickers.
 - **Totals, Breakdown and Distributions** read the counters directly. Because every counter is recomputed from SQLite on each scrape, these are **all-time** figures covering your entire log history, and they populate on the very first scrape. They ignore the time picker, and they should agree with `tokensight report`.
 - **Trend** uses `rate()` and `increase()` over what Prometheus has actually scraped. These follow the time picker, and they are **empty on a fresh stack** until a few scrape intervals have gone by. That is not a bug — Prometheus only holds samples it collected itself, and it cannot retroactively ingest the months of history already in SQLite.
 
 The headline **Estimated usage value at API rates** panel is not a bill — see [A note on cost accuracy](#a-note-on-cost-accuracy) before reading anything into the number, especially on a Pro or Max subscription.
 
 **Exporter health** is the row that keeps the rest honest. A parser broken by an upstream log-format change produces a flat, plausible-looking dashboard that is indistinguishable from a quiet week. If `Unpriced requests` is above zero your spend is undercounted; if `Last successful parse` is climbing, nothing is being ingested at all.
+
+### 5. Set a budget
+
+Budgets are opt-in. Give TokenSight a daily or weekly ceiling in USD and it exports `tokensight_budget_utilization_ratio` — current-period spend over your budget, where `1` means spent:
+
+```bash
+tokensight watch --budget-daily 20 --budget-weekly 100
+
+# or, so the setting survives a restart
+export TOKENSIGHT_BUDGET_DAILY_USD=20
+export TOKENSIGHT_BUDGET_WEEKLY_USD=100
+```
+
+```bash
+curl -s localhost:9477/metrics | grep budget_utilization
+tokensight_budget_utilization_ratio{period="daily"} 0.207
+tokensight_budget_utilization_ratio{period="weekly"} 0.387
+```
+
+A few things worth knowing before you alert on it:
+
+- **Periods are calendar periods in your local timezone.** The daily ratio resets at midnight and the weekly one on Monday, so it answers "have I spent today's budget", not "what have I spent in the last 24 hours". Spend before the boundary does not count against the new period, even though the all-time cost counter keeps climbing.
+- **No budget means no metric.** With nothing configured the series is absent rather than zero — the dashboard gauge reads *no budget set*, and the alerts have nothing to fire on. A zero would claim you are comfortably under a limit you never chose.
+- **A budget is machine-wide.** It carries only a `period` label, so the dashboard's Tool and Project pickers do not apply to it.
+- **It is the same estimate as everything else here.** If `Unpriced requests` is nonzero, this ratio is low by whatever those requests cost.
+- **The exporter computes it from SQLite, not from scraped history.** That is why it survives restarting the Docker stack, and why the Grafana gauge and the Alertmanager rule always read one number rather than two approximations of it.
+
+#### Alerts
+
+Once a budget is set, Prometheus evaluates the rules in [`docker/rules.yml`](docker/rules.yml) and Alertmanager shows what is firing at **<http://localhost:9093>**.
+
+| Alert | Fires when | Severity |
+| --- | --- | --- |
+| `TokensightBudgetWarning` | 80% of the period budget is spent, for 5m | warning |
+| `TokensightBudgetExceeded` | The budget is spent, for 2m | critical |
+| `TokensightExporterDown` | Prometheus cannot scrape `tokensight watch`, for 5m | critical |
+| `TokensightParseStale` | No successful pass over a log directory in 10m | warning |
+| `TokensightUnpricedModel` | New requests on a model with no price, so cost is undercounted | warning |
+| `TokensightLogLinesSkipped` | Log lines could not be parsed — usually an upstream format change | warning |
+
+The last four are not decoration. A budget alert that never fires is indistinguishable from being under budget, so the health alerts are what make the budget ones trustworthy.
+
+**By default, alerts go nowhere but the UI.** That is deliberate for a tool whose whole claim is that nothing leaves your machine — notifying Slack means handing a webhook URL your spend pattern. To change that, uncomment one of the receivers in [`docker/alertmanager.yml`](docker/alertmanager.yml), point `route.receiver` at it, and restart:
+
+```bash
+docker compose -f docker/docker-compose.yml restart alertmanager
+```
 
 ### Exported metrics
 
@@ -258,8 +312,9 @@ All metrics are prefixed `tokensight_` and computed from SQLite on every scrape,
 | `tokensight_last_successful_parse_timestamp_seconds` | gauge | `tool` |
 | `tokensight_log_lines_skipped_total` | counter | `tool`, `reason` |
 | `tokensight_unpriced_turns_total` | counter | `tool`, `model` |
+| `tokensight_budget_utilization_ratio` | gauge | `period` |
 
-The last three exist so a parser broken by an upstream log-format change doesn't look identical to "no spend".
+`tokensight_unpriced_turns_total` and the two metrics above it exist so a parser broken by an upstream log-format change doesn't look identical to "no spend".
 
 ---
 

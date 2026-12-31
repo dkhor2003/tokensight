@@ -1,0 +1,70 @@
+# Alertmanager config for the local tokensight stack.
+#
+# The default receiver sends nowhere. That is the honest default for a tool
+# whose whole claim is that nothing leaves your machine: firing alerts are
+# visible in the Alertmanager UI on http://localhost:9093 and in Grafana's
+# Alerting page, and neither requires a token, a webhook URL, or a request to
+# the internet. Wire up one of the commented receivers below to be notified
+# somewhere you will actually look.
+#
+# Prometheus evaluates the rules (docker/rules.yml) and decides what is firing.
+# Alertmanager only decides who hears about it and how often.
+
+route:
+  receiver: "none"
+
+  # Group by alertname AND period so the daily and weekly budgets are separate
+  # notifications. They are different questions — being over for today is
+  # routine, being over for the week is not — and grouping them together would
+  # silence the second one behind the first.
+  group_by: ["alertname", "period"]
+
+  # 30s before the first notification for a new group, to let a burst of
+  # related alerts arrive together rather than as separate pages.
+  group_wait: 30s
+  group_interval: 5m
+
+  # 12h, not the 4h default. A budget alert is true for the rest of the period
+  # by definition — you cannot un-spend the money — so re-notifying every four
+  # hours teaches the reader to ignore it, which is the failure mode that makes
+  # an alert worse than no alert.
+  repeat_interval: 12h
+
+receivers:
+  # A receiver with no configs: alerts land in the UI and go no further.
+  - name: "none"
+
+  # Uncomment ONE of these, set it as `route.receiver` above, and restart the
+  # stack (docker compose restart alertmanager).
+  #
+  # - name: "slack"
+  #   slack_configs:
+  #     - api_url: "https://hooks.slack.com/services/XXX/YYY/ZZZ"
+  #       channel: "#alerts"
+  #       title: '{{ .CommonAnnotations.summary }}'
+  #       text: '{{ .CommonAnnotations.description }}'
+  #
+  # - name: "ntfy"
+  #   webhook_configs:
+  #     - url: "https://ntfy.sh/your-private-topic"
+  #
+  # - name: "email"
+  #   email_configs:
+  #     - to: "you@example.com"
+  #       from: "tokensight@localhost"
+  #       smarthost: "smtp.example.com:587"
+  #       auth_username: "you@example.com"
+  #       auth_password: "app-password"
+
+inhibit_rules:
+  # An exceeded budget already says everything the 80% warning would, for the
+  # same period. Without this you get two notifications for one fact, and the
+  # warning lingers as the more alarming alert clears.
+  - source_matchers: ['alertname="TokensightBudgetExceeded"']
+    target_matchers: ['alertname="TokensightBudgetWarning"']
+    equal: ["period"]
+
+  # When the exporter is down, every other tokensight alert is either stale or
+  # about to resolve for the wrong reason. Say the one true thing.
+  - source_matchers: ['alertname="TokensightExporterDown"']
+    target_matchers: ['severity="warning"']

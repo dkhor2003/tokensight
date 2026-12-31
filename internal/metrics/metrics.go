@@ -37,6 +37,12 @@ const (
 	typeCacheWrite = "cache_write"
 )
 
+// Period label values on tokensight_budget_utilization_ratio.
+const (
+	periodDaily  = "daily"
+	periodWeekly = "weekly"
+)
+
 // unknownModel is the `model` label value for usage whose log record carried
 // no model ID.
 //
@@ -116,6 +122,11 @@ var (
 		"API requests whose model ID has no rate in internal/pricing. Nonzero means tokensight_estimated_cost_usd_total is undercounting.",
 		[]string{"tool", "model"}, nil)
 
+	budgetDesc = prometheus.NewDesc(
+		"tokensight_budget_utilization_ratio",
+		"Current-period estimated spend divided by the configured budget. 1 means the budget is spent. Not exported for a period with no budget configured. Undercounts when tokensight_unpriced_turns_total is nonzero.",
+		[]string{"period"}, nil)
+
 	toolCallsDesc = prometheus.NewDesc(
 		"tokensight_tool_calls_total",
 		"Agent tool invocations, by the tool the agent called.",
@@ -128,6 +139,21 @@ var (
 		"Internal: reports a failure to read the database during a scrape.",
 		nil, nil)
 )
+
+// Budget is the configured spend ceiling for each period, in USD.
+//
+// Zero means unset, and an unset period produces no series at all. A budget of
+// $0 has no meaningful ratio (+Inf), and exporting 0 instead would state that
+// the user is under a limit they never chose — the one reading that is
+// certainly wrong, and the same argument that keeps unpriced models out of
+// estimated_cost_usd_total.
+//
+// Declared here rather than reusing config.Budget so this package keeps
+// depending only on store, model and pricing; the caller converts.
+type Budget struct {
+	DailyUSD  float64
+	WeeklyUSD float64
+}
 
 // Options configures the collector.
 type Options struct {
@@ -148,6 +174,18 @@ type Options struct {
 	// against a pool that holds exactly one. Default 10 seconds.
 	Timeout time.Duration
 
+	// Budget is the spend ceiling behind tokensight_budget_utilization_ratio.
+	// The zero value exports no budget series, which is the right behavior for
+	// a user who has not set one: the Grafana gauge reads "no budget set" and
+	// the Alertmanager rule has nothing to fire on.
+	Budget Budget
+
+	// Location is the timezone whose calendar defines a budget period. Default
+	// time.Local, because a budget is stated in the user's own day ("$20 a
+	// day") and a UTC boundary would tell someone in UTC+8 they are over
+	// budget for a day that ended at breakfast.
+	Location *time.Location
+
 	// Now overrides the clock, for tests.
 	Now func() time.Time
 }
@@ -161,6 +199,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Timeout <= 0 {
 		o.Timeout = 10 * time.Second
+	}
+	if o.Location == nil {
+		o.Location = time.Local
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -184,7 +225,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
 		tokensDesc, costDesc, sessionDurationDesc, activeSessionsDesc,
 		sessionCostDesc, turnTokensDesc, lastParseDesc, skippedDesc,
-		unpricedDesc, toolCallsDesc,
+		unpricedDesc, toolCallsDesc, budgetDesc,
 	} {
 		ch <- d
 	}

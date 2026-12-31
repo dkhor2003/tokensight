@@ -217,6 +217,82 @@ func (s *Snapshot) UsageBySessionModel(ctx context.Context) ([]SessionModelUsage
 	return out, nil
 }
 
+// ModelTokens is one model's token usage over some window.
+//
+// No tool or project: this exists for the budget gauge, whose only label is
+// `period`. A budget is a property of the machine, not of a project, so
+// grouping any finer would return rows the caller would immediately sum away.
+type ModelTokens struct {
+	Model string // empty when the log carried no model ID
+
+	Tokens pricing.Tokens
+}
+
+// usageSinceQuery is hoisted to a const so the query-plan test in this package
+// asserts against the exact statement that runs, rather than a copy of it that
+// can drift.
+//
+// The unary plus in `GROUP BY +model` is not a typo. It makes the grouping key
+// an expression rather than a bare column, which stops SQLite from satisfying
+// the GROUP BY with idx_usage_model — a full index scan of all history that
+// measured 100ms against 1.5ms for the ts range seek at 400k rows. With the
+// plus, the planner takes the covering idx_usage_ts range and sorts a handful
+// of groups in a temp B-tree instead.
+//
+// A hint, not a correctness requirement: results are identical either way, NULL
+// models included. It is preferred over INDEXED BY, which names an index in the
+// query and turns a renamed index into a failed scrape rather than a slow one.
+const usageSinceQuery = `
+	SELECT COALESCE(model, ''),
+	       COALESCE(SUM(input_tokens), 0),
+	       COALESCE(SUM(output_tokens), 0),
+	       COALESCE(SUM(cache_read_tokens), 0),
+	       COALESCE(SUM(cache_write_5m_tokens), 0),
+	       COALESCE(SUM(cache_write_1h_tokens), 0)
+	FROM request_usage
+	WHERE ts >= ?
+	GROUP BY +model
+	ORDER BY model`
+
+// UsageSince returns token totals per model for requests at or after `since`.
+//
+// Grouped by model because cost is not stored: the caller prices each model's
+// tokens with internal/pricing and sums. The result is one row per model seen
+// in the window — a handful — regardless of how much history the database
+// holds, which is what keeps the budget gauge off the scrape's critical path.
+//
+// Called once per configured period rather than computing both windows in one
+// pass with conditional sums. Two narrow index range scans over at most seven
+// days of rows are cheap, and the weekly window is not always a superset of the
+// daily one (only one of the two may be configured), so the wide version would
+// have to branch anyway for no measurable gain.
+//
+// `since` is an instant, not a date: the caller decides where a local calendar
+// day begins. Timestamps are stored as UTC unix seconds, so no timezone
+// arithmetic happens in SQL.
+func (s *Snapshot) UsageSince(ctx context.Context, since time.Time) ([]ModelTokens, error) {
+	rows, err := s.q.QueryContext(ctx, usageSinceQuery, since.UTC().Unix())
+	if err != nil {
+		return nil, fmt.Errorf("query usage since: %w", err)
+	}
+	defer rows.Close()
+
+	var out []ModelTokens
+	for rows.Next() {
+		var m ModelTokens
+		if err := rows.Scan(&m.Model,
+			&m.Tokens.Input, &m.Tokens.Output, &m.Tokens.CacheRead,
+			&m.Tokens.CacheWrite5m, &m.Tokens.CacheWrite1h); err != nil {
+			return nil, fmt.Errorf("scan usage since: %w", err)
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate usage since: %w", err)
+	}
+	return out, nil
+}
+
 // ActiveSessionCount is the number of sessions recently active in a project.
 type ActiveSessionCount struct {
 	Tool    string

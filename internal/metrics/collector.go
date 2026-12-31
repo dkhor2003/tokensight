@@ -13,7 +13,7 @@ import (
 
 // Collect implements prometheus.Collector.
 //
-// All seven reads run inside ONE store.Snapshot, so every series in a response
+// Every read runs inside ONE store.Snapshot, so every series in a response
 // describes the same instant. Without that, a `watch` pass committing between
 // two of these steps produces a scrape whose cost totals and per-session cost
 // histogram disagree — measured at roughly one request's worth of spend on a
@@ -39,6 +39,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			c.collectTurnTokens,
 			c.collectActiveSessions,
 			c.collectToolCalls,
+			c.collectBudget,
 			c.collectHealth,
 		}
 		for _, step := range steps {
@@ -201,6 +202,86 @@ func (c *Collector) collectToolCalls(ctx context.Context, snap *store.Snapshot, 
 			float64(t.Calls), t.Tool, t.AgentTool)
 	}
 	return nil
+}
+
+// collectBudget emits the budget utilization gauge, one series per configured
+// period.
+//
+// Computed here rather than as a PromQL recording rule over
+// estimated_cost_usd_total, even though that expression is shorter. Three
+// reasons, in order of how much they matter:
+//
+//  1. The Grafana gauge and the Alertmanager rule must read the SAME number. A
+//     rule based on increase(...[24h]) is a rolling window, so it would
+//     disagree with any panel showing calendar-day spend — and two things that
+//     disagree about whether you are over budget are worth less than either
+//     alone.
+//  2. A calendar period is not expressible in PromQL. There is no "since local
+//     midnight" range selector, and Prometheus has no idea what timezone the
+//     user is in.
+//  3. Prometheus only holds samples it actually scraped, so a rolling-window
+//     rule reports a budget that resets to zero every time the stack restarts.
+//     SQLite holds the whole period regardless.
+//
+// Unpriced models are excluded, exactly as they are from
+// estimated_cost_usd_total, so a nonzero tokensight_unpriced_turns_total means
+// this ratio reads low too — which is why the dashboard shows them together.
+func (c *Collector) collectBudget(ctx context.Context, snap *store.Snapshot, ch chan<- prometheus.Metric, now time.Time) error {
+	periods := []struct {
+		label  string
+		budget float64
+		since  time.Time
+	}{
+		{periodDaily, c.opts.Budget.DailyUSD, startOfDay(now, c.opts.Location)},
+		{periodWeekly, c.opts.Budget.WeeklyUSD, startOfWeek(now, c.opts.Location)},
+	}
+
+	for _, p := range periods {
+		if p.budget <= 0 {
+			// No budget, no series. See metrics.Budget for why this is not a
+			// zero.
+			continue
+		}
+
+		rows, err := snap.UsageSince(ctx, p.since)
+		if err != nil {
+			return err
+		}
+
+		var spend float64
+		for _, r := range rows {
+			if rate, priced := pricing.Lookup(r.Model); priced {
+				spend += rate.Cost(r.Tokens)
+			}
+		}
+
+		ch <- prometheus.MustNewConstMetric(budgetDesc, prometheus.GaugeValue,
+			spend/p.budget, p.label)
+	}
+	return nil
+}
+
+// startOfDay returns midnight at the start of t's day in loc.
+//
+// time.Date normalizes a midnight that does not exist — some zones skip it
+// entirely on a DST spring-forward — to the first valid instant instead of
+// failing, which is the behavior a budget window wants.
+func startOfDay(t time.Time, loc *time.Location) time.Time {
+	t = t.In(loc)
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
+}
+
+// startOfWeek returns midnight on the Monday of t's week in loc.
+//
+// Monday because ISO weeks start there and because a work budget spent over a
+// weekend belongs to the week that just ended, not the one starting. AddDate
+// goes back through time.Date, so a DST transition inside the week shifts the
+// wall clock rather than sliding the boundary by an hour.
+func startOfWeek(t time.Time, loc *time.Location) time.Time {
+	day := startOfDay(t, loc)
+	// time.Weekday is Sunday=0..Saturday=6; this remaps to Monday=0.
+	offset := (int(day.Weekday()) + 6) % 7
+	return day.AddDate(0, 0, -offset)
 }
 
 // skipReasons is the closed set of values for the `reason` label.

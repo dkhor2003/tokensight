@@ -1,13 +1,13 @@
 {
   "uid": "tokensight-overview",
   "title": "Tokensight \u00b7 Cost & Usage",
-  "description": "Local-first cost and token visibility for AI coding tools. Dollar figures are ESTIMATED VALUE AT PAY-AS-YOU-GO API RATES, not an amount owed \u2014 a Pro or Max subscription is a flat fee and is not billed per token. Top rows read all-time totals straight off the counters, which are recomputed from SQLite on every scrape; the trend row uses PromQL over scraped history and only fills in once Prometheus has some.",
+  "description": "Local-first cost and token visibility for AI coding tools. Dollar figures are ESTIMATED VALUE AT PAY-AS-YOU-GO API RATES, not an amount owed \u2014 a Pro or Max subscription is a flat fee and is not billed per token. Top rows read all-time totals straight off the counters, which are recomputed from SQLite on every scrape; the trend row uses PromQL over scraped history and only fills in once Prometheus has some. The budget row reads tokensight_budget_utilization_ratio, which the exporter computes from SQLite over the current local calendar period; it is blank unless a budget is configured on `tokensight watch`, and it is the same number the Alertmanager rules in docker/rules.yml fire on.",
   "tags": [
     "tokensight"
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "editable": true,
   "graphTooltip": 1,
   "refresh": "30s",
@@ -110,6 +110,274 @@
   "panels": [
     {
       "type": "row",
+      "title": "Budget \u00b7 current period (resets at local midnight and on Monday \u2014 not affected by the time picker or the Tool/Project pickers)",
+      "id": 1005,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "type": "gauge",
+      "id": 21,
+      "title": "Daily budget used",
+      "description": "Estimated spend since local midnight, over TOKENSIGHT_BUDGET_DAILY_USD. Computed by the exporter from SQLite, not from scraped history, so it survives a restart of this stack and is the same number the Alertmanager rules read. Shows \"no budget set\" when none is configured \u2014 start the exporter with `TOKENSIGHT_BUDGET_DAILY_USD=20 tokensight watch` or `--budget-daily 20`. Machine-wide: a budget has no tool or project label, so the pickers above do not apply. Undercounts whenever the unpriced-requests stat is nonzero.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tokensight-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "tokensight-prometheus"
+          },
+          "expr": "tokensight_budget_utilization_ratio{period=\"daily\"}",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "min": 0,
+          "max": 1.2,
+          "mappings": [],
+          "noValue": "no budget set",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.8
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true,
+        "minVizWidth": 75,
+        "minVizHeight": 75,
+        "sizing": "auto"
+      }
+    },
+    {
+      "type": "gauge",
+      "id": 22,
+      "title": "Weekly budget used",
+      "description": "Estimated spend since Monday local midnight, over TOKENSIGHT_BUDGET_WEEKLY_USD. Same caveats as the daily gauge: a standard-rate estimate, machine-wide, and low by whatever the unpriced models cost.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tokensight-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 6,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "tokensight-prometheus"
+          },
+          "expr": "tokensight_budget_utilization_ratio{period=\"weekly\"}",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "min": 0,
+          "max": 1.2,
+          "mappings": [],
+          "noValue": "no budget set",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.8
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true,
+        "minVizWidth": 75,
+        "minVizHeight": 75,
+        "sizing": "auto"
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 23,
+      "title": "Budget utilization (as scraped)",
+      "description": "The same gauges over time. Each sawtooth is a period boundary: the ratio drops to zero at local midnight (daily) and on Monday (weekly) while the all-time cost counter keeps climbing. Only covers what Prometheus has scraped, so it is empty on a fresh stack.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tokensight-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "tokensight-prometheus"
+          },
+          "expr": "tokensight_budget_utilization_ratio",
+          "legendFormat": "{{period}}",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "min": 0,
+          "mappings": [],
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.8
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "gradientMode": "opacity",
+            "spanNulls": false,
+            "showPoints": "never",
+            "pointSize": 5,
+            "barAlignment": 0,
+            "axisPlacement": "auto",
+            "axisLabel": "",
+            "axisColorMode": "text",
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "thresholdsStyle": {
+              "mode": "dashed"
+            },
+            "insertNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "row",
       "title": "Totals \u00b7 all time (read straight off the counter \u2014 not affected by the time picker)",
       "id": 1000,
       "collapsed": false,
@@ -117,7 +385,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 0
+        "y": 7
       },
       "panels": []
     },
@@ -134,7 +402,7 @@
         "h": 4,
         "w": 5,
         "x": 0,
-        "y": 1
+        "y": 8
       },
       "targets": [
         {
@@ -201,7 +469,7 @@
         "h": 4,
         "w": 5,
         "x": 5,
-        "y": 1
+        "y": 8
       },
       "targets": [
         {
@@ -268,7 +536,7 @@
         "h": 4,
         "w": 4,
         "x": 10,
-        "y": 1
+        "y": 8
       },
       "targets": [
         {
@@ -335,7 +603,7 @@
         "h": 4,
         "w": 5,
         "x": 14,
-        "y": 1
+        "y": 8
       },
       "targets": [
         {
@@ -407,7 +675,7 @@
         "h": 4,
         "w": 5,
         "x": 19,
-        "y": 1
+        "y": 8
       },
       "targets": [
         {
@@ -478,7 +746,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 12
       },
       "panels": []
     },
@@ -495,7 +763,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 6
+        "y": 13
       },
       "targets": [
         {
@@ -569,7 +837,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 6
+        "y": 13
       },
       "targets": [
         {
@@ -643,7 +911,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 6
+        "y": 13
       },
       "targets": [
         {
@@ -716,7 +984,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 6
+        "y": 13
       },
       "targets": [
         {
@@ -787,7 +1055,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 14
+        "y": 21
       },
       "panels": []
     },
@@ -804,7 +1072,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 15
+        "y": 22
       },
       "targets": [
         {
@@ -914,7 +1182,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 15
+        "y": 22
       },
       "targets": [
         {
@@ -1024,7 +1292,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 15
+        "y": 22
       },
       "targets": [
         {
@@ -1130,7 +1398,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 22
+        "y": 29
       },
       "panels": []
     },
@@ -1147,7 +1415,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 23
+        "y": 30
       },
       "targets": [
         {
@@ -1242,7 +1510,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 23
+        "y": 30
       },
       "targets": [
         {
@@ -1337,7 +1605,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 31
+        "y": 38
       },
       "targets": [
         {
@@ -1432,7 +1700,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 31
+        "y": 38
       },
       "targets": [
         {
@@ -1529,7 +1797,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 31
+        "y": 38
       },
       "targets": [
         {
@@ -1620,7 +1888,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 39
+        "y": 46
       },
       "panels": []
     },
@@ -1637,7 +1905,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 40
+        "y": 47
       },
       "targets": [
         {
@@ -1712,7 +1980,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 40
+        "y": 47
       },
       "targets": [
         {
@@ -1809,7 +2077,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 40
+        "y": 47
       },
       "targets": [
         {

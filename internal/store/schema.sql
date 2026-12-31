@@ -115,3 +115,37 @@ CREATE TABLE IF NOT EXISTS parse_state (
     tool    TEXT PRIMARY KEY,
     last_ok INTEGER NOT NULL
 );
+
+-- tokensight schema — v3
+--
+-- The budget gauge asks a question none of the indexes above can answer: total
+-- spend since a wall-clock instant, across every tool and project. The existing
+-- idx_usage_tool_project_ts leads with `tool`, so a bare `ts >= ?` filter cannot
+-- seek into it.
+--
+-- Covering, not just (ts). Measured on a synthetic 400k-row request_usage (about
+-- a year of heavy use) querying a one-day window:
+--
+--   plain (ts) index          100.8 ms  -- planner ignores it, full index scan
+--   covering index below        1.5 ms  -- range seek, no table lookups
+--
+-- The plain version loses because SQLite prefers idx_usage_model, which
+-- satisfies GROUP BY model without a sort, over a ts range that then needs one.
+-- Including the grouped and summed columns makes the range seek cheap enough to
+-- win outright, and the query pairs this with `GROUP BY +model` so the planner
+-- is not tempted back — see usageSinceQuery in internal/store/metrics.go.
+--
+-- The cost is real: this index duplicates most of the widest table here, so
+-- expect the database file to grow by roughly the size of request_usage. That
+-- buys a scrape whose cost tracks the size of the budget window (at most seven
+-- days) instead of all history, on a /metrics endpoint scraped every 15
+-- seconds forever.
+CREATE INDEX IF NOT EXISTS idx_usage_ts ON request_usage (
+    ts,
+    model,
+    input_tokens,
+    output_tokens,
+    cache_read_tokens,
+    cache_write_5m_tokens,
+    cache_write_1h_tokens
+);

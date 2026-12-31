@@ -2,13 +2,19 @@
 #
 #   tokensight watch            # on the HOST, first — serves :9477/metrics
 #   docker compose -f docker/docker-compose.yml up -d
-#   open http://localhost:3000
+#   open http://localhost:3000  # dashboards
+#   open http://localhost:9093  # firing alerts
 #
-# Both services publish on 127.0.0.1 only. This tool's whole claim is that
+# Budget alerts only fire if a budget is set, which is a property of the
+# exporter on the host, not of this stack:
+#
+#   TOKENSIGHT_BUDGET_DAILY_USD=20 tokensight watch
+#
+# All three services publish on 127.0.0.1 only. This tool's whole claim is that
 # nothing leaves your machine, and a bare "3000:3000" would bind 0.0.0.0 and
 # hand your spend history to anyone on the same coffee-shop wifi — which
 # matters more than usual here, because Grafana is configured for anonymous
-# read access below.
+# read access below, and Alertmanager has no auth at all.
 
 name: tokensight
 
@@ -42,6 +48,32 @@ services:
       - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  alertmanager:
+    # Pinned for the same reason as Prometheus: a milestone whose exit
+    # criterion is "it works after docker compose up" needs the images to stay
+    # the ones it was tested against.
+    image: prom/alertmanager:v0.28.1
+    container_name: tokensight-alertmanager
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      # The UI builds links back to itself from this. Without it, "Silence"
+      # links point at the container hostname, which does not resolve in your
+      # browser.
+      - --web.external-url=http://localhost:9093
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9093/-/healthy"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -85,4 +117,7 @@ services:
 
 volumes:
   prometheus-data:
+  # Holds silences and notification state, so silencing an alert survives a
+  # restart of the stack.
+  alertmanager-data:
   grafana-data:
