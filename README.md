@@ -6,11 +6,9 @@ Everything runs on your machine. Logs are parsed into a local SQLite database, e
 
 ---
 
-## Demo
+## Example Dashboard
 
-<!-- TODO: add a screenshot or GIF of the Grafana dashboard and/or `tokensight report`. -->
-
-_Coming soon._
+![TokenSight Grafana dashboard showing budget gauges, all-time totals, and usage broken down by model, project, token type and agent tool](docs/images/dashboard.png)
 
 ---
 
